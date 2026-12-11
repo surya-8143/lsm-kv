@@ -83,7 +83,8 @@ class MergingIteratorTest {
 
     @Property
     void matchesNewestWinsSemanticsOverRandomOverlappingSources(@ForAll("sources") List<TreeMap<byte[], Value>> sources,
-                                                                @ForAll("probes") List<byte[]> probes) throws IOException {
+                                                                @ForAll("probes") List<byte[]> probes,
+                                                                @ForAll MergingIterator.Strategy strategy) throws IOException {
         // The model: for each key, the value from the newest (lowest-index) source that has it.
         TreeMap<byte[], Value> model = new TreeMap<>(Bytes.COMPARATOR);
         for (int i = sources.size() - 1; i >= 0; i--) {
@@ -102,7 +103,7 @@ class MergingIteratorTest {
             children.add(table.iterator());
         }
 
-        try (MergingIterator it = new MergingIterator(children)) {
+        try (MergingIterator it = new MergingIterator(children, strategy)) {
             it.seekToFirst();
             List<String> actual = new ArrayList<>();
             for (; it.isValid(); it.next()) {
