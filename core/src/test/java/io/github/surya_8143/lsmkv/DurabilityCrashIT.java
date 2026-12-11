@@ -18,7 +18,9 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class DurabilityCrashIT {
 
-    private static final List<String> CRASH_POINTS = List.of("wal.after-append", "wal.after-sync");
+    /** The writer uses a 4 KiB memtable, so flushes are frequent and the flush points get hit too. */
+    private static final List<String> CRASH_POINTS = List.of("wal.after-append", "wal.after-sync",
+            "flush.after-table-write", "flush.after-manifest", "manifest.after-tmp-write");
 
     @Test
     void acknowledgedWritesSurviveRepeatedCrashes(@TempDir Path base) throws Exception {
