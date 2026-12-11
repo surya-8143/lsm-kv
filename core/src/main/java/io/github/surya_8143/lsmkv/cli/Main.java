@@ -1,0 +1,150 @@
+package io.github.surya_8143.lsmkv.cli;
+
+import io.github.surya_8143.lsmkv.env.FileNames;
+import io.github.surya_8143.lsmkv.env.NioEnv;
+import io.github.surya_8143.lsmkv.memtable.Value;
+import io.github.surya_8143.lsmkv.sstable.Footer;
+import io.github.surya_8143.lsmkv.sstable.IndexBlock;
+import io.github.surya_8143.lsmkv.sstable.TableIterator;
+import io.github.surya_8143.lsmkv.sstable.TableReader;
+import io.github.surya_8143.lsmkv.util.Bytes;
+import io.github.surya_8143.lsmkv.version.FileMeta;
+import io.github.surya_8143.lsmkv.version.Manifest;
+import io.github.surya_8143.lsmkv.version.ManifestState;
+import io.github.surya_8143.lsmkv.version.VersionEdit.LeveledFile;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Command-line entry point ({@code java -jar lsm-kv-core.jar <command> ...}).
+ *
+ * <pre>
+ *   dump-sst &lt;file&gt;        footer, index, every entry and summary stats of one table
+ *   dump-manifest &lt;dir&gt;    the store's live tables per level, from its MANIFEST
+ * </pre>
+ *
+ * Keys and values print as quoted text when they are printable ASCII and as hex otherwise; long
+ * values are cut at 32 bytes. Exit codes: 0 success, 1 error, 2 bad usage.
+ */
+public final class Main {
+
+    private static final int SHOWN_VALUE_BYTES = 32;
+
+    private Main() {}
+
+    /** Runs a command and exits with its status. */
+    public static void main(String[] args) {
+        int status = run(args, System.out, System.err);
+        if (status != 0) {
+            System.exit(status);
+        }
+    }
+
+    /** Runs a command, printing to {@code out} and {@code err}, and returns the exit status. */
+    public static int run(String[] args, PrintStream out, PrintStream err) {
+        if (args.length != 2) {
+            return usage(err);
+        }
+        try {
+            switch (args[0]) {
+                case "dump-sst" -> dumpTable(Path.of(args[1]), out);
+                case "dump-manifest" -> dumpManifest(Path.of(args[1]), out);
+                default -> {
+                    return usage(err);
+                }
+            }
+            return 0;
+        } catch (IOException | RuntimeException e) {
+            err.println("error: " + e);
+            return 1;
+        }
+    }
+
+    private static int usage(PrintStream err) {
+        err.println("usage: lsm-kv dump-sst <file> | dump-manifest <dir>");
+        return 2;
+    }
+
+    private static void dumpTable(Path file, PrintStream out) throws IOException {
+        long number = FileNames.parse(file.getFileName().toString())
+                .map(FileNames.ParsedName::number).orElse(0L);
+        try (TableReader table = TableReader.open(NioEnv.INSTANCE, file, number)) {
+            Footer footer = table.footer();
+            out.printf("Table %s (%,d bytes)%n", file.getFileName(), NioEnv.INSTANCE.size(file));
+            out.printf("Footer: bloom @%d len %d, index @%d len %d, entries %d, version %d%n",
+                    footer.bloomOffset(), footer.bloomLength(), footer.indexOffset(), footer.indexLength(),
+                    footer.entries(), footer.version());
+
+            IndexBlock index = table.index();
+            out.printf("Index: %d data blocks%n", index.count());
+            for (int i = 0; i < index.count(); i++) {
+                out.printf("  block %d: offset %d, size %d, last key %s%n",
+                        i, index.offset(i), index.size(i), Bytes.describe(index.lastKey(i)));
+            }
+
+            out.println("Entries:");
+            long entries = 0;
+            long tombstones = 0;
+            long keyBytes = 0;
+            long valueBytes = 0;
+            try (TableIterator it = table.iterator()) {
+                for (it.seekToFirst(); it.isValid(); it.next()) {
+                    Value value = it.value();
+                    out.printf("  %s = %s%n", Bytes.describe(it.key()), describe(value));
+                    entries++;
+                    tombstones += value.tombstone() ? 1 : 0;
+                    keyBytes += it.key().length;
+                    valueBytes += value.bytes().length;
+                }
+            }
+            out.printf("Stats: %d entries (%d tombstone%s), %d data blocks, %,d key bytes, %,d value bytes%n",
+                    entries, tombstones, tombstones == 1 ? "" : "s", index.count(), keyBytes, valueBytes);
+        }
+    }
+
+    private static void dumpManifest(Path dir, PrintStream out) throws IOException {
+        ManifestState state = Manifest.read(NioEnv.INSTANCE, dir)
+                .orElseThrow(() -> new IOException("no MANIFEST in " + dir));
+        out.printf("MANIFEST in %s%n", dir);
+        out.printf("format %d, next file %d, log number %d, levels %d%n",
+                Manifest.FORMAT_VERSION, state.nextFileNumber(), state.logNumber(), state.levels());
+        byte[][] pointers = state.compactPointers();
+        for (int level = 0; level < pointers.length; level++) {
+            if (pointers[level] != null) {
+                out.printf("compact pointer L%d = %s%n", level, Bytes.describe(pointers[level]));
+            }
+        }
+        for (int level = 0; level < state.levels(); level++) {
+            List<FileMeta> files = new ArrayList<>();
+            for (LeveledFile f : state.files()) {
+                if (f.level() == level) {
+                    files.add(f.file());
+                }
+            }
+            if (files.isEmpty()) {
+                continue;
+            }
+            long bytes = files.stream().mapToLong(FileMeta::size).sum();
+            out.printf("L%d: %d file%s, %,d bytes%n", level, files.size(), files.size() == 1 ? "" : "s", bytes);
+            for (FileMeta f : files) {
+                out.printf("  #%d [%s .. %s] %d entries, %,d bytes%n",
+                        f.number(), Bytes.describe(f.smallest()), Bytes.describe(f.largest()), f.entries(), f.size());
+            }
+        }
+    }
+
+    private static String describe(Value value) {
+        if (value.tombstone()) {
+            return "TOMBSTONE";
+        }
+        byte[] bytes = value.bytes();
+        if (bytes.length <= SHOWN_VALUE_BYTES) {
+            return Bytes.describe(bytes);
+        }
+        return Bytes.describe(Arrays.copyOf(bytes, SHOWN_VALUE_BYTES)) + "... (" + bytes.length + " bytes)";
+    }
+}
