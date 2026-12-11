@@ -8,6 +8,7 @@ import io.github.surya_8143.lsmkv.env.FileNames.ParsedName;
 import io.github.surya_8143.lsmkv.iterator.RangeIterator;
 import io.github.surya_8143.lsmkv.memtable.MemTable;
 import io.github.surya_8143.lsmkv.memtable.Value;
+import io.github.surya_8143.lsmkv.testing.CrashPoints;
 import io.github.surya_8143.lsmkv.util.FramedRecord;
 import io.github.surya_8143.lsmkv.wal.LogReader;
 import io.github.surya_8143.lsmkv.wal.LogWriter;
@@ -324,9 +325,11 @@ public final class LsmStore implements KvStore {
                 throwIfWalFailed();
                 log.addRecord(record);
                 stats.recordWalRecord(record.length + FramedRecord.HEADER_BYTES);
+                CrashPoints.hit("wal.after-append");
                 if (sync) {
                     log.sync();
                     stats.recordWalSync();
+                    CrashPoints.hit("wal.after-sync");
                 }
             } catch (IOException e) {
                 walFailure = e;
