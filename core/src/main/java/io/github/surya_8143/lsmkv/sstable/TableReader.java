@@ -1,6 +1,8 @@
 package io.github.surya_8143.lsmkv.sstable;
 
 import io.github.surya_8143.lsmkv.CorruptionException;
+import io.github.surya_8143.lsmkv.Stats;
+import io.github.surya_8143.lsmkv.bloom.BloomFilter;
 import io.github.surya_8143.lsmkv.env.Env;
 import io.github.surya_8143.lsmkv.env.RandomReadFile;
 import io.github.surya_8143.lsmkv.memtable.Value;
@@ -13,10 +15,10 @@ import java.nio.file.Path;
 /**
  * Reads an SSTable written by {@link TableBuilder}.
  *
- * <p>{@link #open} reads only the footer and the index; data blocks are read on demand. A point
- * lookup binary-searches the in-memory index for the one block that may hold the key, reads it with
- * a single positional read, verifies its checksum and searches it. Immutable after opening and safe to
- * share between threads.
+ * <p>{@link #open} reads only the footer, the Bloom filter and the index; data blocks are read on
+ * demand. A point lookup asks the filter first; if the key may be present, it binary-searches the
+ * in-memory index for the one block that may hold the key, reads it with a single positional read,
+ * verifies its checksum and searches it. Immutable after opening and safe to share between threads.
  */
 public final class TableReader implements Closeable {
 
@@ -25,21 +27,32 @@ public final class TableReader implements Closeable {
     private final RandomReadFile file;
     private final Footer footer;
     private final IndexBlock index;
+    private final BloomFilter filter;
+    private final Stats stats;
 
-    private TableReader(Path path, long number, RandomReadFile file, Footer footer, IndexBlock index) {
+    private TableReader(Path path, long number, RandomReadFile file, Footer footer, IndexBlock index,
+                        BloomFilter filter, Stats stats) {
         this.path = path;
         this.number = number;
         this.file = file;
         this.footer = footer;
         this.index = index;
+        this.filter = filter;
+        this.stats = stats;
+    }
+
+    /** Opens a table for inspection, with throwaway statistics. */
+    public static TableReader open(Env env, Path path, long number) throws IOException {
+        return open(env, path, number, new Stats());
     }
 
     /**
-     * Opens table number {@code number} at {@code path}, verifying the footer and the index.
+     * Opens table number {@code number} at {@code path}, verifying the footer, the Bloom filter and
+     * the index, and recording reads and filter results in {@code stats}.
      *
      * @throws CorruptionException if the file is not a valid table
      */
-    public static TableReader open(Env env, Path path, long number) throws IOException {
+    public static TableReader open(Env env, Path path, long number, Stats stats) throws IOException {
         RandomReadFile file = env.openRandomRead(path);
         try {
             long size = file.size();
@@ -48,10 +61,12 @@ public final class TableReader implements Closeable {
             }
             Footer footer = Footer.decode(read(file, size - Footer.SIZE, Footer.SIZE));
             long dataEnd = footer.bloomOffset();
-            if (footer.bloomOffset() + footer.bloomLength() > footer.indexOffset()
+            if (footer.bloomOffset() + footer.bloomLength() != footer.indexOffset()
                     || footer.indexOffset() + footer.indexLength() != size - Footer.SIZE) {
                 throw new CorruptionException("%s: footer offsets don't match the file size".formatted(path.getFileName()));
             }
+            BloomFilter filter = footer.bloomLength() == 0 ? null
+                    : BloomFilter.decode(read(file, footer.bloomOffset(), footer.bloomLength()));
             IndexBlock index = IndexBlock.decode(read(file, footer.indexOffset(), footer.indexLength()));
             long expected = 0;
             for (int i = 0; i < index.count(); i++) {
@@ -64,7 +79,7 @@ public final class TableReader implements Closeable {
                 throw new CorruptionException("%s: data blocks end at %d but the footer says %d"
                         .formatted(path.getFileName(), expected, dataEnd));
             }
-            return new TableReader(path, number, file, footer, index);
+            return new TableReader(path, number, file, footer, index, filter, stats);
         } catch (IOException | RuntimeException e) {
             file.close();
             throw e;
@@ -73,16 +88,29 @@ public final class TableReader implements Closeable {
 
     /**
      * Returns the value or tombstone stored for {@code key}, or {@code null} if this table doesn't
-     * contain it.
+     * contain it. Checks the Bloom filter first, so most absent keys cost no block read.
      */
     public Value get(byte[] key) throws IOException {
-        int block = index.find(key);
-        if (block == index.count()) {
-            return null;
+        if (filter != null) {
+            stats.recordBloomCheck();
+            if (!filter.mightContain(key)) {
+                stats.recordBloomNegative();
+                return null;
+            }
         }
-        BlockIterator it = readBlock(block).iterator();
-        it.seek(key);
-        return it.isValid() && Bytes.compare(it.key(), key) == 0 ? it.value() : null;
+        Value result = null;
+        int block = index.find(key);
+        if (block < index.count()) {
+            BlockIterator it = readBlock(block).iterator();
+            it.seek(key);
+            if (it.isValid() && Bytes.compare(it.key(), key) == 0) {
+                result = it.value();
+            }
+        }
+        if (filter != null && result == null) {
+            stats.recordBloomFalsePositive();
+        }
+        return result;
     }
 
     /** Returns an unpositioned cursor over every entry, tombstones included. */
@@ -92,6 +120,7 @@ public final class TableReader implements Closeable {
 
     /** Reads and verifies data block {@code i}. */
     Block readBlock(int i) throws IOException {
+        stats.recordBlockRead();
         try {
             return new Block(read(file, index.offset(i), index.size(i)));
         } catch (CorruptionException e) {
@@ -113,6 +142,16 @@ public final class TableReader implements Closeable {
     /** Returns the number of data blocks. */
     public int blockCount() {
         return index.count();
+    }
+
+    /** Returns whether the table has a Bloom filter. */
+    public boolean hasFilter() {
+        return filter != null;
+    }
+
+    /** Returns the Bloom filter, or {@code null}, for inspection tools. */
+    public BloomFilter filter() {
+        return filter;
     }
 
     /** Returns the footer, for inspection tools. */

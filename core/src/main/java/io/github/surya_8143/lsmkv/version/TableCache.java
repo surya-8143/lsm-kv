@@ -1,5 +1,6 @@
 package io.github.surya_8143.lsmkv.version;
 
+import io.github.surya_8143.lsmkv.Stats;
 import io.github.surya_8143.lsmkv.env.Env;
 import io.github.surya_8143.lsmkv.env.FileNames;
 import io.github.surya_8143.lsmkv.sstable.TableReader;
@@ -20,19 +21,21 @@ public final class TableCache implements Closeable {
 
     private final Env env;
     private final Path dir;
+    private final Stats stats;
     private final Map<Long, TableReader> readers = new HashMap<>();
 
-    /** Creates a cache for the tables in {@code dir}. */
-    public TableCache(Env env, Path dir) {
+    /** Creates a cache for the tables in {@code dir} whose readers record into {@code stats}. */
+    public TableCache(Env env, Path dir, Stats stats) {
         this.env = env;
         this.dir = dir;
+        this.stats = stats;
     }
 
     /** Returns the reader for table {@code number}, opening (and verifying) it if needed. */
     public synchronized TableReader get(long number) throws IOException {
         TableReader reader = readers.get(number);
         if (reader == null) {
-            reader = TableReader.open(env, FileNames.tableFile(dir, number), number);
+            reader = TableReader.open(env, FileNames.tableFile(dir, number), number, stats);
             readers.put(number, reader);
         }
         return reader;

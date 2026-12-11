@@ -31,6 +31,10 @@ public final class Stats {
     private final LongAdder walSyncs = new LongAdder();
     private final LongAdder flushes = new LongAdder();
     private final LongAdder flushBytes = new LongAdder();
+    private final LongAdder bloomChecks = new LongAdder();
+    private final LongAdder bloomNegatives = new LongAdder();
+    private final LongAdder bloomFalsePositives = new LongAdder();
+    private final LongAdder blockReads = new LongAdder();
 
     /** Creates zeroed counters. */
     public Stats() {
@@ -107,6 +111,46 @@ public final class Stats {
     /** Bytes of tables written by flushes. */
     public long flushBytes() {
         return flushBytes.sum();
+    }
+
+    /** Bloom filter checks made by point lookups. */
+    public long bloomChecks() {
+        return bloomChecks.sum();
+    }
+
+    /** Checks where the filter said "definitely absent", each one saving a block read. */
+    public long bloomNegatives() {
+        return bloomNegatives.sum();
+    }
+
+    /** Checks where the filter said "maybe" but the table didn't have the key. */
+    public long bloomFalsePositives() {
+        return bloomFalsePositives.sum();
+    }
+
+    /** Data blocks read from disk (not served by the block cache). */
+    public long blockReads() {
+        return blockReads.sum();
+    }
+
+    /** Records a Bloom filter check. */
+    public void recordBloomCheck() {
+        bloomChecks.increment();
+    }
+
+    /** Records a Bloom filter "definitely absent". */
+    public void recordBloomNegative() {
+        bloomNegatives.increment();
+    }
+
+    /** Records a Bloom filter false positive. */
+    public void recordBloomFalsePositive() {
+        bloomFalsePositives.increment();
+    }
+
+    /** Records a data block read from disk. */
+    public void recordBlockRead() {
+        blockReads.increment();
     }
 
     /** Records one flush that wrote a table of {@code bytes} bytes. */
@@ -190,6 +234,10 @@ public final class Stats {
         out.put("wal_syncs", walSyncs());
         out.put("flushes", flushes());
         out.put("flush_bytes", flushBytes());
+        out.put("bloom_checks", bloomChecks());
+        out.put("bloom_negatives", bloomNegatives());
+        out.put("bloom_false_positives", bloomFalsePositives());
+        out.put("block_reads", blockReads());
         return out;
     }
 

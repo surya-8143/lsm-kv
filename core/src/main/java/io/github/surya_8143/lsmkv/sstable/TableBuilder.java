@@ -1,6 +1,7 @@
 package io.github.surya_8143.lsmkv.sstable;
 
 import io.github.surya_8143.lsmkv.Options;
+import io.github.surya_8143.lsmkv.bloom.BloomFilterBuilder;
 import io.github.surya_8143.lsmkv.env.Env;
 import io.github.surya_8143.lsmkv.env.WritableFile;
 import io.github.surya_8143.lsmkv.memtable.Value;
@@ -13,15 +14,16 @@ import java.nio.file.Path;
  * Writes one SSTable from entries added in strictly increasing key order.
  *
  * <pre>
- *   | data block × N | bloom block (Phase 4) | index block | footer (48 B) |
+ *   | data block × N | bloom block (absent when bloomBitsPerKey = 0) | index block | footer (48 B) |
  * </pre>
  *
  * <p>Entries fill a {@link BlockBuilder}; once it reaches {@code blockSize} the block is written out
  * and its last key, offset and size go into the {@link IndexBlock}. {@link #finish()} writes the
  * index and the {@link Footer}, fsyncs the file and returns its {@link FileMeta}. A table is never
  * modified after that; until then it is invisible to the store, and {@link #abandon()} deletes it.
- * Tombstones are written like any other entry: they must keep shadowing older values in deeper
- * levels. Not thread-safe.
+ * Tombstones are written like any other entry, and added to the Bloom filter: they must keep
+ * shadowing older values in deeper tables, which they can't do if the filter makes reads skip them.
+ * Not thread-safe.
  */
 public final class TableBuilder {
 
@@ -32,25 +34,31 @@ public final class TableBuilder {
     private final WritableFile file;
     private final BlockBuilder data;
     private final IndexBlock.Builder index = new IndexBlock.Builder();
+    private final int bloomBitsPerKey;
+    private final BloomFilterBuilder bloom;
     private long offset;
     private byte[] smallest;
     private byte[] largest;
     private long entries;
     private boolean closed;
 
-    private TableBuilder(Env env, Path path, long number, int blockSize, int restartInterval, WritableFile file) {
+    private TableBuilder(Env env, Path path, long number, Options options, WritableFile file) {
         this.env = env;
         this.path = path;
         this.number = number;
-        this.blockSize = blockSize;
-        this.data = new BlockBuilder(restartInterval);
+        this.blockSize = options.blockSize();
+        this.data = new BlockBuilder(options.blockRestartInterval());
+        this.bloomBitsPerKey = options.bloomBitsPerKey();
+        this.bloom = bloomBitsPerKey > 0 ? new BloomFilterBuilder() : null;
         this.file = file;
     }
 
-    /** Creates {@code path} and returns a builder for table number {@code number}. */
+    /**
+     * Creates {@code path} and returns a builder for table number {@code number}, using the block size,
+     * restart interval and Bloom filter density from {@code options}.
+     */
     public static TableBuilder create(Env env, Path path, long number, Options options) throws IOException {
-        return new TableBuilder(env, path, number, options.blockSize(), options.blockRestartInterval(),
-                env.newWritableFile(path));
+        return new TableBuilder(env, path, number, options, env.newWritableFile(path));
     }
 
     /**
@@ -65,6 +73,9 @@ public final class TableBuilder {
         }
         if (smallest == null) {
             smallest = key;
+        }
+        if (bloom != null) {
+            bloom.add(key);
         }
         data.add(key, value);
         largest = key;
@@ -95,10 +106,16 @@ public final class TableBuilder {
         }
         flushBlock();
         long bloomOffset = offset;
+        int bloomLength = 0;
+        if (bloom != null) {
+            byte[] filter = bloom.build(bloomBitsPerKey);
+            append(filter);
+            bloomLength = filter.length;
+        }
         byte[] indexBlock = index.finish();
         long indexOffset = offset;
         append(indexBlock);
-        append(new Footer(bloomOffset, 0, indexOffset, indexBlock.length, entries, Footer.FORMAT_VERSION).encode());
+        append(new Footer(bloomOffset, bloomLength, indexOffset, indexBlock.length, entries, Footer.FORMAT_VERSION).encode());
         file.sync();
         file.close();
         closed = true;

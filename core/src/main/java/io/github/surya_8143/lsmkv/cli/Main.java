@@ -78,6 +78,12 @@ public final class Main {
             out.printf("Footer: bloom @%d len %d, index @%d len %d, entries %d, version %d%n",
                     footer.bloomOffset(), footer.bloomLength(), footer.indexOffset(), footer.indexLength(),
                     footer.entries(), footer.version());
+            if (table.hasFilter()) {
+                out.printf("Bloom: %,d bits, k = %d, %.1f bits per key%n", table.filter().numBits(),
+                        table.filter().hashCount(), (double) table.filter().numBits() / Math.max(1, footer.entries()));
+            } else {
+                out.println("Bloom: none");
+            }
 
             IndexBlock index = table.index();
             out.printf("Index: %d data blocks%n", index.count());

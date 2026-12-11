@@ -116,10 +116,10 @@ public final class LsmStore implements KvStore {
         Env env = options.env();
         env.createDirs(dir);
         DirLock lock = env.lock(FileNames.lock(dir));
-        TableCache tables = new TableCache(env, dir);
+        Stats stats = new Stats();
+        TableCache tables = new TableCache(env, dir, stats);
         LogWriter log = null;
         try {
-            Stats stats = new Stats();
             VersionSet versions = new VersionSet(env, dir, options.maxLevels());
             versions.recover();
             List<ParsedName> files = storeFiles(env, dir);
