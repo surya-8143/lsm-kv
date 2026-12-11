@@ -3,6 +3,8 @@ package io.github.surya_8143.lsmkv.sstable;
 import io.github.surya_8143.lsmkv.CorruptionException;
 import io.github.surya_8143.lsmkv.Stats;
 import io.github.surya_8143.lsmkv.bloom.BloomFilter;
+import io.github.surya_8143.lsmkv.cache.BlockKey;
+import io.github.surya_8143.lsmkv.cache.ShardedLruCache;
 import io.github.surya_8143.lsmkv.env.Env;
 import io.github.surya_8143.lsmkv.env.RandomReadFile;
 import io.github.surya_8143.lsmkv.memtable.Value;
@@ -29,9 +31,10 @@ public final class TableReader implements Closeable {
     private final IndexBlock index;
     private final BloomFilter filter;
     private final Stats stats;
+    private final ShardedLruCache<BlockKey, Block> cache;
 
     private TableReader(Path path, long number, RandomReadFile file, Footer footer, IndexBlock index,
-                        BloomFilter filter, Stats stats) {
+                        BloomFilter filter, Stats stats, ShardedLruCache<BlockKey, Block> cache) {
         this.path = path;
         this.number = number;
         this.file = file;
@@ -39,20 +42,23 @@ public final class TableReader implements Closeable {
         this.index = index;
         this.filter = filter;
         this.stats = stats;
+        this.cache = cache;
     }
 
-    /** Opens a table for inspection, with throwaway statistics. */
+    /** Opens a table for inspection, uncached and with throwaway statistics. */
     public static TableReader open(Env env, Path path, long number) throws IOException {
-        return open(env, path, number, new Stats());
+        return open(env, path, number, new Stats(), null);
     }
 
     /**
      * Opens table number {@code number} at {@code path}, verifying the footer, the Bloom filter and
-     * the index, and recording reads and filter results in {@code stats}.
+     * the index. Reads and filter results are recorded in {@code stats}; data blocks are shared
+     * through {@code cache}, or read every time if it is {@code null}.
      *
      * @throws CorruptionException if the file is not a valid table
      */
-    public static TableReader open(Env env, Path path, long number, Stats stats) throws IOException {
+    public static TableReader open(Env env, Path path, long number, Stats stats,
+                                   ShardedLruCache<BlockKey, Block> cache) throws IOException {
         RandomReadFile file = env.openRandomRead(path);
         try {
             long size = file.size();
@@ -79,7 +85,7 @@ public final class TableReader implements Closeable {
                 throw new CorruptionException("%s: data blocks end at %d but the footer says %d"
                         .formatted(path.getFileName(), expected, dataEnd));
             }
-            return new TableReader(path, number, file, footer, index, filter, stats);
+            return new TableReader(path, number, file, footer, index, filter, stats, cache);
         } catch (IOException | RuntimeException e) {
             file.close();
             throw e;
@@ -118,15 +124,34 @@ public final class TableReader implements Closeable {
         return new TableIterator(this);
     }
 
-    /** Reads and verifies data block {@code i}. */
+    /**
+     * Returns data block {@code i}: from the cache if present, otherwise read from disk, verified, and
+     * cached. Concurrent misses on the same block may both read it; the second put just replaces the
+     * first, so the only cost is a duplicate read.
+     */
     Block readBlock(int i) throws IOException {
+        BlockKey key = null;
+        if (cache != null) {
+            key = new BlockKey(number, index.offset(i));
+            Block cached = cache.get(key);
+            if (cached != null) {
+                stats.recordCacheHit();
+                return cached;
+            }
+            stats.recordCacheMiss();
+        }
         stats.recordBlockRead();
+        Block block;
         try {
-            return new Block(read(file, index.offset(i), index.size(i)));
+            block = new Block(read(file, index.offset(i), index.size(i)));
         } catch (CorruptionException e) {
             throw new CorruptionException("%s, block %d at offset %d: %s"
                     .formatted(path.getFileName(), i, index.offset(i), e.getMessage()), e);
         }
+        if (cache != null) {
+            cache.put(key, block);
+        }
+        return block;
     }
 
     /** Returns the table's file number. */

@@ -1,5 +1,7 @@
 package io.github.surya_8143.lsmkv;
 
+import io.github.surya_8143.lsmkv.cache.BlockKey;
+import io.github.surya_8143.lsmkv.cache.ShardedLruCache;
 import io.github.surya_8143.lsmkv.env.DirLock;
 import io.github.surya_8143.lsmkv.env.Env;
 import io.github.surya_8143.lsmkv.env.FileNames;
@@ -11,6 +13,7 @@ import io.github.surya_8143.lsmkv.iterator.RangeIterator;
 import io.github.surya_8143.lsmkv.memtable.MemTable;
 import io.github.surya_8143.lsmkv.memtable.MemTableIterator;
 import io.github.surya_8143.lsmkv.memtable.Value;
+import io.github.surya_8143.lsmkv.sstable.Block;
 import io.github.surya_8143.lsmkv.sstable.TableBuilder;
 import io.github.surya_8143.lsmkv.testing.CrashPoints;
 import io.github.surya_8143.lsmkv.util.FramedRecord;
@@ -117,7 +120,13 @@ public final class LsmStore implements KvStore {
         env.createDirs(dir);
         DirLock lock = env.lock(FileNames.lock(dir));
         Stats stats = new Stats();
-        TableCache tables = new TableCache(env, dir, stats);
+        // Weight = block bytes plus a rough per-entry overhead (node, key, map entry). Shards get at
+        // least 64 KiB each so that every shard can hold a reasonable number of blocks.
+        ShardedLruCache<BlockKey, Block> blockCache = options.blockCacheBytes() == 0 ? null
+                : new ShardedLruCache<>(options.blockCacheBytes(),
+                        ShardedLruCache.shardsFor(options.blockCacheBytes(), 64 * 1024),
+                        block -> block.size() + 96L, stats::recordCacheEviction);
+        TableCache tables = new TableCache(env, dir, stats, blockCache);
         LogWriter log = null;
         try {
             VersionSet versions = new VersionSet(env, dir, options.maxLevels());

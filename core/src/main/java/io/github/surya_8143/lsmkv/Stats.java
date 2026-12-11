@@ -35,6 +35,9 @@ public final class Stats {
     private final LongAdder bloomNegatives = new LongAdder();
     private final LongAdder bloomFalsePositives = new LongAdder();
     private final LongAdder blockReads = new LongAdder();
+    private final LongAdder cacheHits = new LongAdder();
+    private final LongAdder cacheMisses = new LongAdder();
+    private final LongAdder cacheEvictions = new LongAdder();
 
     /** Creates zeroed counters. */
     public Stats() {
@@ -131,6 +134,36 @@ public final class Stats {
     /** Data blocks read from disk (not served by the block cache). */
     public long blockReads() {
         return blockReads.sum();
+    }
+
+    /** Data block lookups served by the block cache. */
+    public long cacheHits() {
+        return cacheHits.sum();
+    }
+
+    /** Data block lookups the block cache couldn't serve. */
+    public long cacheMisses() {
+        return cacheMisses.sum();
+    }
+
+    /** Blocks evicted from the block cache to make room. */
+    public long cacheEvictions() {
+        return cacheEvictions.sum();
+    }
+
+    /** Records a block cache hit. */
+    public void recordCacheHit() {
+        cacheHits.increment();
+    }
+
+    /** Records a block cache miss. */
+    public void recordCacheMiss() {
+        cacheMisses.increment();
+    }
+
+    /** Records a block cache eviction. */
+    public void recordCacheEviction() {
+        cacheEvictions.increment();
     }
 
     /** Records a Bloom filter check. */
@@ -238,6 +271,9 @@ public final class Stats {
         out.put("bloom_negatives", bloomNegatives());
         out.put("bloom_false_positives", bloomFalsePositives());
         out.put("block_reads", blockReads());
+        out.put("cache_hits", cacheHits());
+        out.put("cache_misses", cacheMisses());
+        out.put("cache_evictions", cacheEvictions());
         return out;
     }
 

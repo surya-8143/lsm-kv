@@ -1,7 +1,10 @@
 package io.github.surya_8143.lsmkv.version;
 
 import io.github.surya_8143.lsmkv.Stats;
+import io.github.surya_8143.lsmkv.cache.BlockKey;
+import io.github.surya_8143.lsmkv.cache.ShardedLruCache;
 import io.github.surya_8143.lsmkv.env.Env;
+import io.github.surya_8143.lsmkv.sstable.Block;
 import io.github.surya_8143.lsmkv.env.FileNames;
 import io.github.surya_8143.lsmkv.sstable.TableReader;
 import java.io.Closeable;
@@ -22,20 +25,25 @@ public final class TableCache implements Closeable {
     private final Env env;
     private final Path dir;
     private final Stats stats;
+    private final ShardedLruCache<BlockKey, Block> blockCache;
     private final Map<Long, TableReader> readers = new HashMap<>();
 
-    /** Creates a cache for the tables in {@code dir} whose readers record into {@code stats}. */
-    public TableCache(Env env, Path dir, Stats stats) {
+    /**
+     * Creates a cache for the tables in {@code dir} whose readers record into {@code stats} and share
+     * {@code blockCache} ({@code null} for no block cache).
+     */
+    public TableCache(Env env, Path dir, Stats stats, ShardedLruCache<BlockKey, Block> blockCache) {
         this.env = env;
         this.dir = dir;
         this.stats = stats;
+        this.blockCache = blockCache;
     }
 
     /** Returns the reader for table {@code number}, opening (and verifying) it if needed. */
     public synchronized TableReader get(long number) throws IOException {
         TableReader reader = readers.get(number);
         if (reader == null) {
-            reader = TableReader.open(env, FileNames.tableFile(dir, number), number, stats);
+            reader = TableReader.open(env, FileNames.tableFile(dir, number), number, stats, blockCache);
             readers.put(number, reader);
         }
         return reader;
