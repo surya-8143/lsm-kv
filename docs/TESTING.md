@@ -5,7 +5,9 @@
 | Kind | What it proves | Where | Per build | Nightly |
 |---|---|---|---|---|
 | Unit | Each component in isolation | `*Test` next to each package | always | always |
-| Model-based | The store behaves exactly like a `TreeMap` | `LsmStoreOracleTest`, `testkit/OracleModel` | 1,000 sequences | 50,000 |
+| Model-based | The store behaves exactly like a `TreeMap`, under every combination of Bloom on/off × cache on/off × restart interval 1/16 | `LsmStoreOracleTest`, `testkit/OracleModel` | 1,000 sequences | 50,000 |
+| Read-path I/O | Absent keys read no data blocks (only false positives do); a hot key is read from disk once; theoretical false-positive rates hold | `BloomReadTest`, `BlockCacheTest`, `BloomFilterTest` (with `testkit/CountingEnv`) | always | always |
+| Reference models | The LRU matches `LinkedHashMap(accessOrder = true)`; Murmur3 matches Guava on 10k inputs; the loser tree merges like the heap with log₂k comparisons | `LruCacheTest`, `Murmur3Test`, `LoserTreeTest` | always | always |
 | Format / corruption | Every truncation and byte flip is detected, never misread | `LogTest`, `FramedRecordTest`, `WriteBatchCodingTest` | always | always |
 | Process crash | No acknowledged write lost, no phantom write | `DurabilityCrashIT`, `testkit/CrashHarness` | 25 rounds | 500 |
 | Crash mid-flush | Every flush step and the MANIFEST rename are crash-safe; recovery leaves no debris and is idempotent | `FlushCrashPointIT` | 3 points × 4 rounds + 1 | same |
@@ -13,7 +15,7 @@
 
 ## Model-based testing (the oracle)
 
-[`OracleModel`](../core/src/test/java/io/github/surya_8143/lsmkv/testkit/OracleModel.java) generates random sequences of `Put`, `Delete`, `Get`, `Scan(start, end, limit)`, `Batch` and `Reopen` over a 200-key space. The key space mixes `k%03d` strings, prefixes like `k1`/`k10`, big-endian integers with the high bit set, and `0x00`/`0xFF`. Every operation is mirrored into a `TreeMap` with unsigned byte order, and every read must agree.
+[`OracleModel`](../core/src/test/java/io/github/surya_8143/lsmkv/testkit/OracleModel.java) generates random sequences of `Put`, `Delete`, `Get`, `Scan(start, end, limit)`, `Batch`, `Reopen` and `Flush` over a 200-key space. Each sequence also draws one of 8 store configurations, so every combination of Bloom filters, block cache and restart interval is exercised in every build. The key space mixes `k%03d` strings, prefixes like `k1`/`k10`, big-endian integers with the high bit set, and `0x00`/`0xFF`. Every operation is mirrored into a `TreeMap` with unsigned byte order, and every read must agree.
 
 jqwik shrinks a failing sequence to a minimal one. `OracleModelTest` checks the oracle itself: planted bugs (a lost delete, an unbounded scan, a dropped batch) must be caught.
 

@@ -103,3 +103,75 @@ Same command and machine. The store now flushes the 4 MiB memtable to a level-0 
 
 - **Fsync cost is not about log size.** Rotating the log at about 4 MB did not bring single-writer fsync back to the 0.5 ms seen in a 10k-put run. Log size alone doesn't explain why sustained runs pay about 2 ms per fsync, and the cause is still open; the likeliest candidate is the drive's behavior under a long stream of flush commands.
 - **Unsynced writes got faster although each flush now writes a table.** In Phase 2 the memtable grew to a million entries; now it stays at about 4 MiB, so the skip list is shallower and mostly cache-resident. The flushes run on the writer's thread and show up as the 29 ms maximum latency.
+
+## Reads: Bloom filters, block cache, block layout (Phase 4)
+
+**Setup:**
+- 1,000,000 keys (`k%015d` of even numbers), 100-byte values, written in random order. Every flushed table therefore spans the whole key range: about 45 overlapping level-0 tables, since there is no compaction until Phase 5.
+- Reopen (cold cache), warm up with 20k reads, then measure 200k operations on one thread.
+- Pinned to the performance cores. The defaults are 10 Bloom bits/key, a 64 MiB cache, 4 KiB blocks and restart interval 16.
+- `--threads`, `--sync`, `--bloom-bits`, `--cache-mb`, `--block-size` and `--restart-interval` take lists, and **each comparison below ran in a single JVM session**. Run-to-run variation on this laptop is ±15–30%: the default `readrandom` configuration measured 46.7k, 34.3k and 45.3k ops/s in three sessions. So compare rows within a table, not across tables.
+
+```
+java -cp bench/target/bench.jar io.github.surya_8143.lsmkv.bench.DbBench --num 1000000 --reads 200000 \
+     --workload readmissing --bloom-bits 0,10 --cache-mb 64
+```
+
+**Bloom filters, absent keys (`readmissing`):**
+
+| Filter | ops/s | p50 | p99 | Block reads per lookup | Filter negatives per lookup |
+|---|---|---|---|---|---|
+| none | 2,814 | 240 µs | 1.56 ms | 17.00 | — |
+| 10 bits/key | **46,255** | 12.8 µs | 101 µs | **0.13** | 44.6 |
+
+- Each absent key falls inside the range of all ~45 tables. Without filters, each table costs a block lookup: 45 lookups, of which 62% hit the cache, leaving 17 reads from disk.
+- With filters, 44.6 of 45 tables are skipped outright. The remaining 0.36 per lookup are false positives (0.8%), mostly served from the cache.
+- Result: 16× the throughput for 1.25 MB of filters (1.1% of table bytes).
+
+**Block cache, skewed reads (`readhot`: 90% of reads go to 1% of the keys):**
+
+| Cache | ops/s | p50 | Hit rate | Block reads per lookup |
+|---|---|---|---|---|
+| 0 | 46,741 | 16.7 µs | — | 1.19 |
+| 8 MiB | 78,979 | 8.6 µs | 90.7% | 0.11 |
+| 64 MiB | **86,977** | 7.9 µs | 94.5% | 0.07 |
+
+The 110 MB of tables fit in the OS page cache, so a "disk" read here is really a system call, a copy, a CRC check and a block decode. The block cache skips all four, which makes even 8 MiB worth 1.7×.
+
+**Block size (`readrandom`):**
+
+| Block size | ops/s | p50 | Cache hit | Table bytes |
+|---|---|---|---|---|
+| 1 KiB | **49,020** | 14.4 µs | 57.7% | 113.3 MB |
+| 4 KiB | 34,273 | 18.6 µs | 64.2% | 110.3 MB |
+| 16 KiB | 35,648 | 17.4 µs | 62.2% | 109.3 MB |
+
+Smaller blocks mean less to read, checksum and decode per point lookup, so they won here. Bigger blocks have a smaller index and suit scans, and they compress better once compression exists. 4 KiB stays the default, as in LevelDB, because the 4 KiB vs 16 KiB difference is within noise.
+
+**Restart interval (`readrandom`, 4 KiB blocks):**
+
+| Interval | ops/s | p50 | Cache hit | Table bytes |
+|---|---|---|---|---|
+| 1 (no prefix compression) | 35,565 | 20.4 µs | 55.0% | 126.4 MB |
+| 16 | **45,294** | 14.3 µs | 64.9% | 110.3 MB |
+
+Prefix compression shrinks the tables by 12.8%. It also *speeds up* reads, because more entries fit per block, so the same 64 MiB cache covers more of the data (64.9% vs 55.0% hits).
+
+**Scans (`scan100`: 100 consecutive entries from a random start):** 3,125 ops/s, p50 223 µs, 18.1 block reads per scan. The merge has to open and position an iterator in every one of the ~45 overlapping level-0 tables. This is the cost Phase 5's compaction removes.
+
+## Micro-benchmarks (JMH, Phase 4)
+
+Pinned to the performance cores, 2 forks, 3 × 1 s warm-up + 5 × 1 s measurement. Errors are 99.9% confidence intervals, and they were wide (±20–50%) on this laptop.
+
+| Benchmark | Result |
+|---|---|
+| Murmur3-128, 16 / 100 / 1024 bytes | 34 ± 33 / 62 ± 8 / 548 ± 114 ns |
+| `mightContain`, 1M-key filter (1.2 MiB), present / absent | 233 ± 94 / 125 ± 84 ns |
+| k-way merge, ns per entry, heap vs loser tree, k = 2 | 215 ± 47 vs **135** ± 18 |
+| k = 4 | 333 ± 119 vs **203** ± 14 |
+| k = 8 | 363 ± 44 vs **216** ± 55 |
+| k = 16 | **214** ± 69 vs 239 ± 101 |
+| k = 32 | 502 ± 42 vs **248** ± 117 |
+| k = 64 | 308 ± 134 vs **208** ± 54 |
+
+The loser tree makes exactly log₂k comparisons per advance against about 1.9 × log₂k for the heap; this is counted deterministically in `LoserTreeTest`. It was faster at 5 of 6 values of k, so it is the default.

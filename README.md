@@ -11,7 +11,8 @@ A crash-safe, persistent key-value store built from scratch in Java 25 on a log-
 | Phase 1 | Hand-written skip-list memtable, the full `KvStore` API in memory, model-based tests against `TreeMap` | done |
 | Phase 2 | Write-ahead log with group commit and three sync policies; kill-and-recover and simulated power-loss tests | done |
 | `v0.1` | SSTables, flush, MANIFEST and crash-safe recovery: a persistent single-node store | done |
-| `v0.2` | Bloom filters, block cache, leveled compaction, concurrency | next |
+| Phase 4 | Bloom filters (16× faster absent-key lookups), sharded LRU block cache, loser-tree merge | done |
+| `v0.2` | Leveled compaction, background flush and compaction, lock-free memtable reads | next |
 | `v1.0` | Redis-protocol server, benchmarks, documentation | planned |
 | `v1.1` | 3-node replication with a from-scratch Raft implementation | planned |
 

@@ -106,7 +106,41 @@ Recovery is idempotent, and a crash *during* recovery is itself recoverable (tes
 - **LevelDB's append-only MANIFEST log:** cheaper per edit for stores with thousands of tables. Our snapshot rewrite is simpler and is a few KB here.
 - **B-tree pages updated in place:** cheaper reads and no compaction, but random writes, write-ahead pages for torn-page protection, and locking for readers.
 
-**Known Phase 3 limitations** (addressed in Phases 4–5):
+**Known Phase 3 limitations** (Bloom filters arrive in Phase 4, compaction and background flushing in Phase 5):
 - Without compaction, level 0 grows without bound, and a point lookup may read one block from every table whose range covers the key.
 - Without Bloom filters, even lookups for absent keys read blocks.
 - Flushes run on the writing thread.
+
+## 4. Faster reads: Bloom filters, the block cache and the loser tree
+
+### Bloom filters
+
+**Problem.** Level 0's tables overlap, so a lookup may check many tables, and a key that isn't in a table still costs a block read from it. Lookups for absent keys are common: "does this user exist?", inserts that check first, and every miss in a read-through cache.
+
+**Design.** Every table carries a Bloom filter over all its keys ([`BloomFilterBuilder`](../core/src/main/java/io/github/surya_8143/lsmkv/bloom/BloomFilterBuilder.java)):
+- 10 bits per key by default;
+- k = round(10·ln 2) = 7 bit positions per key, computed as (h1 + i·h2) mod m from one 128-bit [Murmur3](../core/src/main/java/io/github/surya_8143/lsmkv/util/Murmur3.java) hash (Kirsch–Mitzenmacher double hashing).
+
+A lookup asks the filter before the index. "No" is certain, and the table is skipped without reading a block. "Maybe" is wrong about 0.82% of the time in theory; we measured 0.86% over 100k absent keys (9.06% at 5 bits/key against 9.2% in theory). **Tombstones go into the filter too:** otherwise a read would skip the table holding the tombstone and find the older value it was meant to hide (tested).
+
+**Alternatives.**
+- **Cuckoo or xor filters:** a smaller false-positive rate per bit, but more complex to build.
+- **Partitioned filters (RocksDB):** load one filter piece per index block, which matters only when filters stop fitting in memory.
+
+### Block cache
+
+**Problem.** Hot keys are read again and again; each read is a positional read plus a CRC check plus block parsing.
+
+**Design.**
+- **Structure:** a hand-written LRU ([`LruCache`](../core/src/main/java/io/github/surya_8143/lsmkv/cache/LruCache.java)): a `HashMap` to find nodes, plus a doubly linked list between sentinel nodes in recency order. Get, put and evict are all O(1).
+- **Capacity:** measured in bytes (block size + 96).
+- **What's cached:** *parsed, checksum-verified* blocks, keyed by (file number, offset). File numbers are never reused, so a stale entry can never be served for another table.
+- **Sharding:** [`ShardedLruCache`](../core/src/main/java/io/github/surya_8143/lsmkv/cache/ShardedLruCache.java) uses up to 16 shards by key hash, so readers rarely contend for one lock. Each shard gets at least 64 KiB: with 16 shards, a 2 KiB cache gave each shard less than one block and cached nothing, which a test caught.
+
+**Alternatives.**
+- **CLOCK, or LRU with a second-chance queue (RocksDB's mid-point insertion):** better resistance to scans flushing out hot blocks.
+- **Relying on the OS page cache alone:** blocks would still need a CRC check and parsing on every read.
+
+### Merging: loser tree vs heap
+
+A scan merges up to dozens of sources. A binary heap costs about 2·log₂k comparisons per output, because sift-down compares against both children at each level. A [loser tree](../core/src/main/java/io/github/surya_8143/lsmkv/iterator/LoserTree.java) stores each match's loser, so replaying the winner's path costs exactly one comparison per level. Measured: log₂k comparisons per advance (3/4/6 at k = 8/16/64) against 5.7/7.7/11.3 for the heap, and 1.5–2× faster for 5 of 6 tested k. The loser tree is the default; the heap remains as a strategy option.

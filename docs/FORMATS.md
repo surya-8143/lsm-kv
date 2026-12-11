@@ -85,7 +85,15 @@ type  = 0 PUT, 1 TOMBSTONE (valueLen = 0)
 
 ### Bloom block
 
-Empty in Phase 3 (`bloomLen = 0`, so `bloomOff = indexOff`). From Phase 4: `| numBits u32 | k u8 | u64 words × ⌈numBits/64⌉ | crc32c u32 |`.
+```
+| numBits u32 | k u8 | u64 words × numBits/64 | crc32c u32 |
+```
+
+- `numBits = max(64, keys × bloomBitsPerKey)`, rounded up to a multiple of 64.
+- `k = clamp(round(bloomBitsPerKey × ln 2), 1, 30)`.
+- Bit `i` of a key is `(h1 + i·h2) mod numBits`, where `(h1, h2)` is the key's Murmur3 x64-128 hash with seed 0.
+- Every key is added, tombstones included.
+- Absent when `bloomBitsPerKey = 0`: then `bloomLen = 0` and `bloomOff = indexOff`.
 
 ### Index block
 
