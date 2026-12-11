@@ -57,3 +57,56 @@ A process crash never loses acknowledged writes under any policy, because they a
 - **Appending log deltas to the MANIFEST:** relevant in Phase 3; see that chapter when it exists.
 
 **Known limitation.** If a value itself contains a byte sequence that forms a valid frame (for example, an application storing log records as values), a torn write of that record can look like corruption in paranoid mode.
+
+## 3. SSTables, flush, the MANIFEST and recovery
+
+**Problem.** Memory is finite and log replay gets slower as the log grows. Data has to move into a durable, sorted, searchable form, and the store needs to know, after any crash, exactly which files are live.
+
+**Design: immutable sorted tables.** When the memtable passes `memtableSize` (4 MiB), the commit leader:
+1. Starts a new log and fsyncs the directory.
+2. Freezes the memtable as the *immutable memtable* (still readable) and starts an empty one.
+3. Writes the immutable memtable, in key order, to a new **level-0 table**, tombstones included, and fsyncs it.
+4. Writes a MANIFEST that lists the table and records the new log number.
+5. Drops the immutable memtable and deletes logs below the new log number.
+
+The order makes every crash point safe, and each one is tested by halting a child JVM there:
+
+| Crash after | On disk | Recovery |
+|---|---|---|
+| Step 3 (`flush.after-table-write`) | An unlisted table, plus the old log | Deletes the orphan table, replays the log |
+| Step 4 (`flush.after-manifest`) | The new MANIFEST, plus an obsolete log | Ignores the log below the log number, then deletes it |
+| Writing `MANIFEST.tmp` (`manifest.after-tmp-write`) | The old MANIFEST, plus a temp file | Deletes the temp file; the old state is still consistent |
+
+**Table format** (details in [FORMATS.md](FORMATS.md)):
+- **Data blocks:** about 4 KiB each, prefix-compressed, with a full key every 16 entries.
+- **Sparse index:** one entry per block (last key, offset, size), searched with binary search.
+- **Footer:** 48 bytes, with a magic number.
+
+A point lookup reads exactly one block. Every byte is covered by a checksum or the magic number.
+
+**Why immutable?**
+- No in-place updates, so there are no torn pages to repair, readers never need locks, and caching (Phase 4) is trivial.
+- Writes are always sequential.
+- The cost: obsolete versions and tombstones pile up until compaction (Phase 5) merges tables.
+
+**Read path.** Memtable → immutable memtable → level-0 tables newest first. Each table's key range is checked first, so tables that can't contain the key are skipped; the first answer wins, and a tombstone means "not found". Scans merge all sources with a k-way [`MergingIterator`](../core/src/main/java/io/github/surya_8143/lsmkv/iterator/MergingIterator.java) (a min-heap on key, then source age).
+
+**The MANIFEST** is one checksummed record holding the whole state. It is replaced atomically: write `MANIFEST.tmp`, fsync, rename over `MANIFEST`, fsync the directory. A [`VersionSet`](../core/src/main/java/io/github/surya_8143/lsmkv/version/VersionSet.java) installs a new immutable [`Version`](../core/src/main/java/io/github/surya_8143/lsmkv/version/Version.java) only after its MANIFEST is durable.
+
+**Recovery** ([`LsmStore.open`](../core/src/main/java/io/github/surya_8143/lsmkv/LsmStore.java)):
+1. Lock the directory, load the MANIFEST, and raise the file counter past every number on disk.
+2. Open and verify every listed table.
+3. Replay logs at or above the log number, flushing to level 0 whenever the memtable fills.
+4. Flush the rest and write a MANIFEST that points at a fresh log.
+5. Start that log, and delete obsolete logs and orphan tables.
+
+Recovery is idempotent, and a crash *during* recovery is itself recoverable (tested). A clean `close()` flushes, so the next open replays nothing.
+
+**Alternatives.**
+- **LevelDB's append-only MANIFEST log:** cheaper per edit for stores with thousands of tables. Our snapshot rewrite is simpler and is a few KB here.
+- **B-tree pages updated in place:** cheaper reads and no compaction, but random writes, write-ahead pages for torn-page protection, and locking for readers.
+
+**Known Phase 3 limitations** (addressed in Phases 4–5):
+- Without compaction, level 0 grows without bound, and a point lookup may read one block from every table whose range covers the key.
+- Without Bloom filters, even lookups for absent keys read blocks.
+- Flushes run on the writing thread.

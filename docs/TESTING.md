@@ -8,6 +8,7 @@
 | Model-based | The store behaves exactly like a `TreeMap` | `LsmStoreOracleTest`, `testkit/OracleModel` | 1,000 sequences | 50,000 |
 | Format / corruption | Every truncation and byte flip is detected, never misread | `LogTest`, `FramedRecordTest`, `WriteBatchCodingTest` | always | always |
 | Process crash | No acknowledged write lost, no phantom write | `DurabilityCrashIT`, `testkit/CrashHarness` | 25 rounds | 500 |
+| Crash mid-flush | Every flush step and the MANIFEST rename are crash-safe; recovery leaves no debris and is idempotent | `FlushCrashPointIT` | 3 points × 4 rounds + 1 | same |
 | Power loss | Each sync policy keeps what it promises | `PowerLossTest`, `GroupCommitTest`, `WalFailureTest` | always | always |
 
 ## Model-based testing (the oracle)
@@ -33,6 +34,17 @@ The harness then reopens the directory and checks:
 - at most the one in-flight write appears beyond the last acknowledgement.
 
 `CrashHarnessTest` proves the verifier rejects lost, wrong, missing and phantom keys. Replay a failure with `-Dlsmkv.crash.seed=<seed>`, which is printed at the start of each run.
+
+The writer uses a 4 KiB memtable, so it flushes every few writes and kills land mid-flush too. The crash points are:
+- `wal.after-append`, `wal.after-sync`;
+- `flush.after-table-write`, `flush.after-manifest`;
+- `manifest.after-tmp-write`.
+
+A MANIFEST crash point can fire inside the child's own recovery, before it acknowledges anything; the harness treats that as a crash during recovery and verifies the next recovery. `FlushCrashPointIT` additionally checks the files after every crash:
+- no orphan `.sst`;
+- no `MANIFEST.tmp`;
+- every table the MANIFEST names exists;
+- a second recovery gives the same result.
 
 ## Why kill -9 isn't enough: power-loss simulation
 

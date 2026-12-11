@@ -6,16 +6,16 @@ Every byte LSM-KV writes, field by field. Conventions throughout:
 - Every record and block carries a **CRC-32C** checksum.
 - Keys sort **unsigned-lexicographically** (`Arrays.compareUnsigned`, like C's `memcmp`).
 
-Sections marked *(planned)* describe formats from later phases; the rest are implemented.
+Sections marked *(planned)* describe formats from later phases; the rest are implemented. `java -jar core/target/lsm-kv-core-*.jar dump-sst <file>` and `dump-manifest <dir>` print any of them.
 
 ## Files in a store directory
 
 | Name | Contents |
 |---|---|
 | `000041.log` | Write-ahead log number 41: framed records, each one `WriteBatch` |
-| `000042.sst` | Sorted table number 42 *(planned, Phase 3)* |
-| `MANIFEST` | The live tables per level, plus counters *(planned, Phase 3)* |
-| `MANIFEST.tmp` | A MANIFEST being written; renamed over `MANIFEST` when complete *(planned)* |
+| `000042.sst` | Sorted table (SSTable) number 42: immutable once written |
+| `MANIFEST` | The live tables per level, the log number and the file counter |
+| `MANIFEST.tmp` | A MANIFEST being written; renamed over `MANIFEST` when complete |
 | `LOCK` | Locked with an OS file lock while a process has the store open |
 
 Logs and tables share one increasing file-number counter. Numbers are zero-padded to six digits; larger numbers keep all their digits.
@@ -62,6 +62,69 @@ count = 2     PUT "k" = "v"    DEL "ab"
 
 Decoding rejects truncation, unknown types, lengths past the end and trailing bytes. Keys are 1 byte to `maxKeySize` (16 KiB default); values are 0 bytes to `maxValueSize` (4 MiB default). A batch is at most 64 MiB, the framed-record limit.
 
-## SSTable, MANIFEST and Raft files *(planned)*
+## SSTable (`*.sst`)
 
-These follow plan §6 and will be documented here as they are implemented in Phases 3 and 8.
+```
+| data block × N | bloom block | index block | footer (48 B) |
+```
+
+Written once, front to back, by a flush or (from Phase 5) a compaction, fsynced, and never modified. A reader opens the footer, then the index; data blocks are read one at a time on demand.
+
+### Data block (target 4 KiB)
+
+```
+| entry × n | restartOffset u32 × r | r u32 | crc32c u32 |
+entry = | shared varint | unshared varint | valueLen varint | type u8 | key suffix (unshared bytes) | value |
+type  = 0 PUT, 1 TOMBSTONE (valueLen = 0)
+```
+
+- Keys strictly increase within a block, and blocks are cut once the encoded size reaches `blockSize`.
+- **Prefix compression:** `shared` is the number of leading bytes this key has in common with the previous key, and only the rest (`unshared`) is stored. Every `blockRestartInterval`-th entry (default 16) is a **restart point** with `shared = 0`.
+- The restart offsets let a reader binary-search the full keys at the restart points, then decode forward at most 16 entries.
+- The CRC covers every byte before it. A block is rejected before any entry is decoded if the CRC, the restart count or any restart offset is invalid.
+
+### Bloom block
+
+Empty in Phase 3 (`bloomLen = 0`, so `bloomOff = indexOff`). From Phase 4: `| numBits u32 | k u8 | u64 words × ⌈numBits/64⌉ | crc32c u32 |`.
+
+### Index block
+
+```
+| count u32 | (keyLen varint | last key of block | offset u64 | size u32) × count | crc32c u32 |
+```
+
+One entry per data block, in order. The block that may contain a key is the first whose last key is ≥ the key, found by binary search. On open, the reader also checks that the blocks tile the data region exactly: each block starts where the previous one ended, and the last one ends at `bloomOff`.
+
+### Footer (48 bytes, at the end of the file)
+
+| Offset | Field | Type |
+|---|---|---|
+| 0 | `bloomOff` | u64 |
+| 8 | `bloomLen` | u32 |
+| 12 | `indexOff` | u64 |
+| 20 | `indexLen` | u32 |
+| 24 | `entries` | u64 |
+| 32 | `version` (1) | u32 |
+| 36 | CRC-32C of bytes 0–35 | u32 |
+| 40 | magic `0x4C534D4B56303031` ("LSMKV001") | u64 |
+
+A file whose last 8 bytes aren't the magic is "not an LSM-KV table". Every byte of a table is covered by a block CRC, the index CRC, the footer CRC or the magic; a test flips each byte of a table in turn and checks that a full read always detects it and never returns a wrong value.
+
+## MANIFEST
+
+One framed record (see above) holding the whole state:
+
+```
+| version u32 (1) | nextFile u64 | logNumber u64 | levels u8 |
+| compactPointer × levels (len varint, 0 = none | key) |
+| fileCount u32 | (level u8 | number u64 | size u64 | entries u64 | smallest (varint + bytes) | largest (varint + bytes)) × fileCount |
+```
+
+- `logNumber`: logs numbered below it have been flushed into tables and are not replayed; recovery deletes them.
+- `nextFile`: the next file number to hand out. Recovery also raises it past any number found in the directory.
+- **Replacement sequence:** write `MANIFEST.tmp` → fsync → atomic rename over `MANIFEST` → fsync the directory (Linux). A crash before the rename leaves the old MANIFEST in effect; recovery deletes the stray temp file.
+- Unlike LevelDB, which appends each edit to a manifest log, the whole snapshot is rewritten. That is simpler, and cheap while the manifest is a few KB.
+
+## Raft files *(planned, Phase 8)*
+
+`hardstate` (`| term u64 | votedFor i32 | commit u64 |`) and `log` (`| index u64 | term u64 | command |` per entry), both as framed records.

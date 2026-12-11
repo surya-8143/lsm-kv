@@ -10,8 +10,8 @@ A crash-safe, persistent key-value store built from scratch in Java 25 on a log-
 |---|---|---|
 | Phase 1 | Hand-written skip-list memtable, the full `KvStore` API in memory, model-based tests against `TreeMap` | done |
 | Phase 2 | Write-ahead log with group commit and three sync policies; kill-and-recover and simulated power-loss tests | done |
-| `v0.1` | SSTables, flush, MANIFEST and recovery: a persistent single-node store | next |
-| `v0.2` | Bloom filters, block cache, leveled compaction, concurrency | planned |
+| `v0.1` | SSTables, flush, MANIFEST and crash-safe recovery: a persistent single-node store | done |
+| `v0.2` | Bloom filters, block cache, leveled compaction, concurrency | next |
 | `v1.0` | Redis-protocol server, benchmarks, documentation | planned |
 | `v1.1` | 3-node replication with a from-scratch Raft implementation | planned |
 
@@ -23,6 +23,15 @@ Requires JDK 25. The Maven Wrapper downloads Maven itself.
 ./mvnw -B verify        # Bash
 .\mvnw.cmd -B verify    # PowerShell
 ```
+
+## Inspect a store
+
+```
+java -jar core/target/lsm-kv-core-0.1.0-SNAPSHOT.jar dump-manifest <store dir>
+java -jar core/target/lsm-kv-core-0.1.0-SNAPSHOT.jar dump-sst <store dir>/000005.sst
+```
+
+Formats: [docs/FORMATS.md](docs/FORMATS.md). Design: [docs/DESIGN.md](docs/DESIGN.md). Tests: [docs/TESTING.md](docs/TESTING.md).
 
 ## License
 

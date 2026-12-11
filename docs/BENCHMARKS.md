@@ -90,3 +90,16 @@ Group commit turns 16 concurrent writers into 8.5 writes per fsync and 5.6× the
 | `periodic` (1 s) | 173,863 ops/s (p50 3.9 µs) | 105,602 ops/s | 100,565 ops/s |
 
 Without fsync there is no I/O to share, so group commit is pure coordination cost: every write passes through one leader, and throughput falls as threads are added. `periodic` and `none` are equivalent apart from 5–9 background syncs per run. The 100k-put versions of these runs lasted under a second and varied by ±40% between configurations, which is too short to trust, so the 1M-put runs are reported. All runs show a few maximum latencies of 15–50 ms, consistent with JIT compilation or GC pauses; Phase 6 adds GC logging to attribute them.
+
+### Phase 3 rerun: with flushes and log rotation (2026-12-11)
+
+Same command and machine. The store now flushes the 4 MiB memtable to a level-0 table and starts a new log each time.
+
+| Configuration | Phase 2 | Phase 3 |
+|---|---|---|
+| `every`, 1 thread, 100k | 554 ops/s, p50 2.27 ms | 626 ops/s, p50 2.01 ms |
+| `every`, 16 threads, 100k | 3,104 ops/s (8.5 writes/fsync) | 3,319 ops/s (8.5 writes/fsync) |
+| `none`, 1 thread, 1M | 223,530 ops/s, p50 3.5 µs | 284,503 ops/s, p50 2.3 µs |
+
+- **Fsync cost is not about log size.** Rotating the log at about 4 MB did not bring single-writer fsync back to the 0.5 ms seen in a 10k-put run. Log size alone doesn't explain why sustained runs pay about 2 ms per fsync, and the cause is still open; the likeliest candidate is the drive's behavior under a long stream of flush commands.
+- **Unsynced writes got faster although each flush now writes a table.** In Phase 2 the memtable grew to a million entries; now it stays at about 4 MiB, so the skip list is shallower and mostly cache-resident. The flushes run on the writer's thread and show up as the 29 ms maximum latency.
