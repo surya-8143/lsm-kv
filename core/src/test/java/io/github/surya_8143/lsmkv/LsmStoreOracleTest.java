@@ -21,8 +21,8 @@ import net.jqwik.api.Provide;
  */
 class LsmStoreOracleTest {
 
-    /** Phase 2: the write-ahead log makes reopening meaningful; flush and compaction come later. */
-    private static final EnumSet<Capability> CAPABILITIES = EnumSet.of(Capability.REOPEN);
+    /** Phase 3: reopen and flush; compaction arrives in Phase 5. */
+    private static final EnumSet<Capability> CAPABILITIES = EnumSet.of(Capability.REOPEN, Capability.FLUSH);
 
     /**
      * fsync doesn't change what a live store or a cleanly reopened store returns, so skip it here for

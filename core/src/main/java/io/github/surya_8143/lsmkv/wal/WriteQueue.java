@@ -70,7 +70,10 @@ public final class WriteQueue {
     private boolean closed;
     private long groupsCommitted;
 
-    /** A queued write and its completion state, guarded by the queue lock. */
+    /**
+     * A queued write and its completion state, guarded by the queue lock. An exclusive slot (see
+     * {@link #exclusive}) has no batch and is never grouped with others.
+     */
     private static final class Writer {
         final WriteBatch batch;
         final boolean sync;
@@ -82,6 +85,10 @@ public final class WriteQueue {
             this.batch = batch;
             this.sync = sync;
             this.turn = turn;
+        }
+
+        boolean isExclusive() {
+            return batch == null;
         }
     }
 
@@ -175,6 +182,9 @@ public final class WriteQueue {
         it.next();
         while (it.hasNext()) {
             Writer next = it.next();
+            if (next.isExclusive()) {
+                break;
+            }
             size += next.batch.approximateSize();
             if (size > limit) {
                 break;
@@ -191,6 +201,43 @@ public final class WriteQueue {
             case RuntimeException e -> throw e;
             case Error e -> throw e;
             default -> throw new IllegalStateException(failure);
+        }
+    }
+
+    /**
+     * Runs {@code action} with the queue lock held, after every write queued before it and before
+     * every write queued after it, so it never overlaps a commit. The store uses it for maintenance
+     * such as forcing a flush.
+     *
+     * @throws IllegalStateException if the queue has been closed
+     */
+    public void exclusive(FinalAction action) throws IOException {
+        lock.lock();
+        try {
+            if (closed) {
+                throw new IllegalStateException("store is closed");
+            }
+            Writer me = new Writer(null, false, lock.newCondition());
+            queue.addLast(me);
+            while (queue.peekFirst() != me) {
+                me.turn.awaitUninterruptibly();
+            }
+            Throwable failure = null;
+            try {
+                action.run();
+            } catch (IOException | RuntimeException | Error e) {
+                failure = e;
+            }
+            queue.pollFirst();
+            me.done = true;
+            if (queue.isEmpty()) {
+                drained.signalAll();
+            } else {
+                queue.peekFirst().turn.signal();
+            }
+            rethrow(failure);
+        } finally {
+            lock.unlock();
         }
     }
 

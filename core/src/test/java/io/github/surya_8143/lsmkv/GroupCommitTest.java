@@ -31,7 +31,9 @@ class GroupCommitTest {
     @Test
     void concurrentDurableWritesShareFsyncsAndSurvivePowerLoss() throws Exception {
         FaultInjectionEnv env = new FaultInjectionEnv(true);
-        Options options = Options.forTesting().toBuilder().syncPolicy(SyncPolicy.EVERY_WRITE).env(env).build();
+        // A memtable big enough to hold everything: this test is about the log, not about flushing.
+        Options options = Options.forTesting().toBuilder().memtableSize(64L << 20)
+                .syncPolicy(SyncPolicy.EVERY_WRITE).env(env).build();
         LsmStore store = LsmStore.open(dir, options);
 
         try (ExecutorService pool = Executors.newFixedThreadPool(THREADS)) {
@@ -54,12 +56,13 @@ class GroupCommitTest {
         }
 
         long writes = (long) THREADS * WRITES_PER_THREAD;
-        long syncs = env.syncCount();
+        long walSyncs = store.stats().walSyncs();
         long records = store.stats().walRecords();
-        System.out.printf("GroupCommitTest: %d writes, %d log records, %d fsyncs (%.1f writes per fsync)%n",
-                writes, records, syncs, (double) writes / syncs);
-        assertThat(syncs).as("group commit shares fsyncs").isLessThan(writes);
-        assertThat(records).isEqualTo(syncs);
+        System.out.printf("GroupCommitTest: %d writes, %d log records, %d log fsyncs (%.1f writes per fsync)%n",
+                writes, records, walSyncs, (double) writes / walSyncs);
+        assertThat(records).as("every log record of an EveryWrite store is synced").isEqualTo(walSyncs);
+        // The env counts every file's fsyncs (log, MANIFEST, tables); all of them together stay below one per write.
+        assertThat(env.syncCount()).as("group commit shares fsyncs").isLessThan(writes);
 
         env.simulatePowerLoss();
         try {

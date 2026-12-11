@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.surya_8143.lsmkv.env.FileNames;
+import io.github.surya_8143.lsmkv.testkit.FaultInjectionEnv;
 import io.github.surya_8143.lsmkv.util.FramedRecord;
 import io.github.surya_8143.lsmkv.wal.SyncPolicy;
 import java.io.IOException;
@@ -13,16 +14,24 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** Durability through the write-ahead log: what survives close and reopen, and what recovery rejects. */
+/**
+ * Durability through the write-ahead log: what survives close, crash and reopen, and what recovery
+ * rejects. A clean close flushes the memtable and deletes the log, so tests that need a log to
+ * tamper with first "crash" the store: a simulated power loss with every write already synced,
+ * which keeps exactly what a {@code kill -9} would.
+ */
 class LsmStoreRecoveryTest {
 
     @TempDir
     Path dir;
 
-    private final Options options = Options.forTesting();
+    private final FaultInjectionEnv env = new FaultInjectionEnv(true);
+    private final Options options = Options.forTesting().toBuilder().env(env).build();
 
     @Test
     void dataSurvivesCloseAndReopen() throws IOException {
@@ -39,72 +48,68 @@ class LsmStoreRecoveryTest {
     }
 
     @Test
-    void eachOpenStartsANewLogAndLaterLogsWin() throws IOException {
-        try (LsmStore store = LsmStore.open(dir, options)) {
-            store.put(utf8("k"), utf8("v1"));
-            store.put(utf8("gone"), utf8("x"));
+    void dataSurvivesACrashThroughLogReplay() throws IOException {
+        LsmStore store = LsmStore.open(dir, options);
+        store.put(utf8("k"), utf8("v1"));
+        store.put(utf8("gone"), utf8("x"));
+        crash(store);
+        store = LsmStore.open(dir, options);
+        store.put(utf8("k"), utf8("v2"));
+        store.delete(utf8("gone"));
+        crash(store);
+        try (LsmStore reopened = LsmStore.open(dir, options)) {
+            assertThat(reopened.get(utf8("k"))).as("the later session wins").isEqualTo(utf8("v2"));
+            assertThat(reopened.get(utf8("gone"))).isNull();
         }
-        assertThat(logNames()).containsExactly("000001.log");
-        try (LsmStore store = LsmStore.open(dir, options)) {
-            store.put(utf8("k"), utf8("v2"));
-            store.delete(utf8("gone"));
-        }
-        try (LsmStore store = LsmStore.open(dir, options)) {
-            assertThat(store.get(utf8("k"))).isEqualTo(utf8("v2"));
-            assertThat(store.get(utf8("gone"))).isNull();
-        }
-        assertThat(logNames()).containsExactly("000001.log", "000002.log", "000003.log");
+        assertThat(files(".log")).as("replayed logs are flushed and deleted; one current log").hasSize(1);
     }
 
     @Test
-    void aTornTailInTheNewestLogIsTruncatedAndForgotten() throws IOException {
-        try (LsmStore store = LsmStore.open(dir, options)) {
-            for (int i = 0; i < 10; i++) {
-                store.put(utf8("k" + i), utf8("v" + i));
-            }
+    void aTornTailInTheNewestLogIsDropped() throws IOException {
+        LsmStore store = LsmStore.open(dir, options);
+        for (int i = 0; i < 10; i++) {
+            store.put(utf8("k" + i), utf8("v" + i));
         }
-        Path log = FileNames.logFile(dir, 1);
-        long validLength = Files.size(log);
+        crash(store);
         byte[] frame = FramedRecord.encode(new WriteBatch().put(utf8("torn"), new byte[100]).encode());
-        Files.write(log, Arrays.copyOf(frame, frame.length / 2), StandardOpenOption.APPEND);
+        Files.write(FileNames.logFile(dir, 1), Arrays.copyOf(frame, frame.length / 2), StandardOpenOption.APPEND);
 
-        try (LsmStore store = LsmStore.open(dir, options)) {
+        try (LsmStore reopened = LsmStore.open(dir, options)) {
             for (int i = 0; i < 10; i++) {
-                assertThat(store.get(utf8("k" + i))).isEqualTo(utf8("v" + i));
+                assertThat(reopened.get(utf8("k" + i))).isEqualTo(utf8("v" + i));
             }
-            assertThat(store.get(utf8("torn"))).isNull();
+            assertThat(reopened.get(utf8("torn"))).isNull();
         }
-        assertThat(Files.size(log)).as("the torn tail was cut off").isEqualTo(validLength);
-        try (LsmStore store = LsmStore.open(dir, options)) {
-            assertThat(store.get(utf8("k9"))).as("the truncated log is fine as an older log").isEqualTo(utf8("v9"));
+        try (LsmStore again = LsmStore.open(dir, options)) {
+            assertThat(again.get(utf8("k9"))).as("recovery is repeatable").isEqualTo(utf8("v9"));
         }
     }
 
     @Test
     void aDamagedRecordFollowedByValidOnesIsCorruptionUnlessChecksAreLenient() throws IOException {
-        try (LsmStore store = LsmStore.open(dir, options)) {
-            for (int i = 0; i < 5; i++) {
-                store.put(utf8("k" + i), utf8("v" + i));
-            }
+        LsmStore store = LsmStore.open(dir, options);
+        for (int i = 0; i < 5; i++) {
+            store.put(utf8("k" + i), utf8("v" + i));
         }
+        crash(store);
         flipByte(FileNames.logFile(dir, 1), 2);
         assertThatThrownBy(() -> LsmStore.open(dir, options))
                 .isInstanceOf(CorruptionException.class).hasMessageContaining("000001.log");
 
         // Lenient: lose only the damaged record (k0), never the valid ones after it.
-        try (LsmStore store = LsmStore.open(dir, options.toBuilder().paranoidChecks(false).build())) {
-            assertThat(store.get(utf8("k0"))).isNull();
+        try (LsmStore lenient = LsmStore.open(dir, options.toBuilder().paranoidChecks(false).build())) {
+            assertThat(lenient.get(utf8("k0"))).isNull();
             for (int i = 1; i < 5; i++) {
-                assertThat(store.get(utf8("k" + i))).isEqualTo(utf8("v" + i));
+                assertThat(lenient.get(utf8("k" + i))).isEqualTo(utf8("v" + i));
             }
         }
     }
 
     @Test
     void aTornTailInAnOlderLogIsCorruption() throws IOException {
-        try (LsmStore store = LsmStore.open(dir, options)) {
-            store.put(utf8("k"), utf8("v"));
-        }
+        LsmStore store = LsmStore.open(dir, options);
+        store.put(utf8("k"), utf8("v"));
+        crash(store);
         Files.write(FileNames.logFile(dir, 1), new byte[] {1, 2, 3}, StandardOpenOption.APPEND);
         Files.createFile(FileNames.logFile(dir, 2));
         assertThatThrownBy(() -> LsmStore.open(dir, options))
@@ -126,10 +131,13 @@ class LsmStoreRecoveryTest {
     }
 
     @Test
-    void openCreatesMissingDirectories() throws IOException {
+    void openCreatesMissingDirectoriesAndAManifest() throws IOException {
         Path nested = dir.resolve("a").resolve("b");
-        LsmStore.open(nested, options).close();
-        assertThat(Files.exists(FileNames.logFile(nested, 1))).isTrue();
+        try (LsmStore store = LsmStore.open(nested, options)) {
+            assertThat(store.versionForTesting().totalFiles()).isZero();
+            assertThat(Files.exists(FileNames.logFile(nested, 1))).isTrue();
+            assertThat(Files.exists(FileNames.manifest(nested))).isTrue();
+        }
     }
 
     @Test
@@ -179,9 +187,19 @@ class LsmStoreRecoveryTest {
         }
     }
 
-    private java.util.List<String> logNames() throws IOException {
-        try (var files = Files.list(dir)) {
-            return files.map(p -> p.getFileName().toString()).filter(n -> n.endsWith(".log")).sorted().toList();
+    /** Stops the store without a clean close: synced data stays, open handles die, the lock is released. */
+    private void crash(LsmStore store) throws IOException {
+        env.simulatePowerLoss();
+        try {
+            store.close();
+        } catch (IOException expected) {
+            // Its handles died with the simulated crash.
+        }
+    }
+
+    private List<Path> files(String suffix) throws IOException {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(p -> p.getFileName().toString().endsWith(suffix)).toList();
         }
     }
 

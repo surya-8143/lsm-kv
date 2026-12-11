@@ -33,8 +33,8 @@ public final class StoreTarget implements OracleModel.Target, Closeable {
     }
 
     @Override
-    public void flush() {
-        throw new UnsupportedOperationException("flush arrives in Phase 3");
+    public void flush() throws IOException {
+        store.flushForTesting();
     }
 
     @Override

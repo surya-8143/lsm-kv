@@ -5,11 +5,20 @@ import io.github.surya_8143.lsmkv.env.Env;
 import io.github.surya_8143.lsmkv.env.FileNames;
 import io.github.surya_8143.lsmkv.env.FileNames.FileType;
 import io.github.surya_8143.lsmkv.env.FileNames.ParsedName;
+import io.github.surya_8143.lsmkv.iterator.InternalIterator;
+import io.github.surya_8143.lsmkv.iterator.MergingIterator;
 import io.github.surya_8143.lsmkv.iterator.RangeIterator;
 import io.github.surya_8143.lsmkv.memtable.MemTable;
+import io.github.surya_8143.lsmkv.memtable.MemTableIterator;
 import io.github.surya_8143.lsmkv.memtable.Value;
+import io.github.surya_8143.lsmkv.sstable.TableBuilder;
 import io.github.surya_8143.lsmkv.testing.CrashPoints;
 import io.github.surya_8143.lsmkv.util.FramedRecord;
+import io.github.surya_8143.lsmkv.version.FileMeta;
+import io.github.surya_8143.lsmkv.version.TableCache;
+import io.github.surya_8143.lsmkv.version.Version;
+import io.github.surya_8143.lsmkv.version.VersionEdit;
+import io.github.surya_8143.lsmkv.version.VersionSet;
 import io.github.surya_8143.lsmkv.wal.LogReader;
 import io.github.surya_8143.lsmkv.wal.LogWriter;
 import io.github.surya_8143.lsmkv.wal.SyncPolicy;
@@ -19,10 +28,13 @@ import java.lang.System.Logger.Level;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -30,17 +42,21 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 /**
  * The LSM-tree key-value store.
  *
- * <p><strong>Phase 2 (v1): durable through a write-ahead log.</strong> Every write is appended to
- * the log, and fsynced according to the {@link SyncPolicy}, before it is applied to the memtable and
- * acknowledged: the <em>write-ahead rule</em>. On {@link #open}, the store replays every log in
- * file-number order to rebuild the memtable, then starts a new log. All data still lives in memory;
- * flushing to on-disk tables, and deleting old logs, arrive in Phase 3.
+ * <p><strong>Phase 3: a persistent store.</strong> Writes go to the write-ahead log and then the
+ * memtable. When the memtable outgrows {@code memtableSize}, the commit leader <em>rotates</em>: it
+ * starts a new log, freezes the memtable as the immutable memtable, writes it out as a level-0
+ * table, records the table and the new log number in the MANIFEST, and deletes logs that are no
+ * longer needed. The flush is synchronous for now; Phase 5 moves it to a background thread.
  *
- * <p>Concurrency: writes go through a {@link WriteQueue} (group commit), so the log and the memtable
- * have one writer at a time. Until Phase 5 the memtable is guarded by a read-write lock: readers
- * share it, and the commit leader takes it exclusively to apply a group. A failure to write or sync
- * the log is <em>sticky</em>: after it, the log's contents are unknown, so every later write fails
- * fast while reads keep working.
+ * <p>Reads look newest to oldest: memtable, immutable memtable, then level-0 tables newest first,
+ * skipping tables whose key range excludes the key. The first answer wins, and a tombstone means
+ * "not found". Scans merge every source with a {@link MergingIterator}.
+ *
+ * <p>Concurrency: writes go through a {@link WriteQueue} (group commit), so the log, the memtable
+ * and flushes have one writer at a time. A read-write lock guards the memtables (readers share it,
+ * the commit leader takes it to apply a group or swap memtables); tables are immutable and read
+ * without it. Any failure to write the log, a table or the MANIFEST is sticky: later writes fail fast
+ * while reads keep working, and recovery picks up from the last durable state.
  */
 public final class LsmStore implements KvStore {
 
@@ -48,22 +64,30 @@ public final class LsmStore implements KvStore {
 
     private final Path dir;
     private final Options options;
-    private final Stats stats = new Stats();
+    private final Env env;
+    private final Stats stats;
     private final DirLock dirLock;
-    private final MemTable mem;
+    private final VersionSet versions;
+    private final TableCache tableCache;
     private final ReentrantReadWriteLock memLock = new ReentrantReadWriteLock();
+    private MemTable mem = new MemTable();
+    private MemTable imm;
     private final ReentrantLock walLock = new ReentrantLock();
     private LogWriter log;
     private final WriteQueue writeQueue;
     private final Thread periodicSyncer;
     private final AtomicBoolean closed = new AtomicBoolean();
-    private volatile IOException walFailure;
+    private volatile IOException writeFailure;
 
-    private LsmStore(Path dir, Options options, DirLock dirLock, MemTable mem, LogWriter log) {
+    private LsmStore(Path dir, Options options, Stats stats, DirLock dirLock, VersionSet versions,
+                     TableCache tableCache, LogWriter log) {
         this.dir = dir;
         this.options = options;
+        this.env = options.env();
+        this.stats = stats;
         this.dirLock = dirLock;
-        this.mem = mem;
+        this.versions = versions;
+        this.tableCache = tableCache;
         this.log = log;
         this.writeQueue = new WriteQueue(new Committer());
         this.periodicSyncer = options.syncPolicy() instanceof SyncPolicy.Periodic(Duration interval)
@@ -71,11 +95,20 @@ public final class LsmStore implements KvStore {
     }
 
     /**
-     * Opens the store in {@code dir}, creating the directory if needed, and recovers every
-     * acknowledged write from the logs.
+     * Opens the store in {@code dir}, creating it if needed, and recovers its state.
      *
-     * @throws IOException if the directory is locked by another process or can't be read
-     * @throws CorruptionException if a log is damaged in a way that isn't a torn tail
+     * <ol>
+     *   <li>Lock the directory; delete a leftover {@code MANIFEST.tmp}; load the MANIFEST.</li>
+     *   <li>Make sure new file numbers exceed every number on disk.</li>
+     *   <li>Open every table the MANIFEST lists, verifying footers and indexes.</li>
+     *   <li>Replay every log at or above the MANIFEST's log number, in order, flushing to level 0
+     *       whenever the memtable fills. Only the newest log may end in a torn tail.</li>
+     *   <li>Flush what's left and write a MANIFEST pointing at a fresh log number.</li>
+     *   <li>Start the new log, then delete obsolete logs and orphaned tables.</li>
+     * </ol>
+     *
+     * @throws IOException if the directory is locked, or a file is missing or unreadable
+     * @throws CorruptionException if a table, the MANIFEST or a log is damaged
      */
     public static LsmStore open(Path dir, Options options) throws IOException {
         Objects.requireNonNull(dir, "dir");
@@ -83,78 +116,142 @@ public final class LsmStore implements KvStore {
         Env env = options.env();
         env.createDirs(dir);
         DirLock lock = env.lock(FileNames.lock(dir));
+        TableCache tables = new TableCache(env, dir);
         LogWriter log = null;
         try {
-            List<Long> logNumbers = logNumbers(env, dir);
-            MemTable mem = new MemTable();
-            for (int i = 0; i < logNumbers.size(); i++) {
-                replay(env, FileNames.logFile(dir, logNumbers.get(i)), i == logNumbers.size() - 1, options, mem);
+            Stats stats = new Stats();
+            VersionSet versions = new VersionSet(env, dir, options.maxLevels());
+            versions.recover();
+            List<ParsedName> files = storeFiles(env, dir);
+            files.forEach(f -> versions.markFileNumberUsed(f.number()));
+            for (VersionEdit.LeveledFile f : versions.current().allFiles()) {
+                tables.get(f.file().number());
             }
-            long newLogNumber = logNumbers.isEmpty() ? 1 : logNumbers.getLast() + 1;
+
+            List<Long> logs = files.stream()
+                    .filter(f -> f.type() == FileType.LOG && f.number() >= versions.logNumber())
+                    .map(ParsedName::number).sorted().toList();
+            Recovery recovery = new Recovery(env, dir, options, versions, stats);
+            for (int i = 0; i < logs.size(); i++) {
+                recovery.replay(FileNames.logFile(dir, logs.get(i)), i == logs.size() - 1);
+            }
+            recovery.flush();
+            long newLogNumber = versions.newFileNumber();
+            versions.logAndApply(recovery.edit.setLogNumber(newLogNumber));
+
             log = new LogWriter(env.newWritableFile(FileNames.logFile(dir, newLogNumber)));
             // On Linux, fsyncing the log later doesn't persist its directory entry; this does.
             env.syncDir(dir);
-            LOG.log(Level.DEBUG, "opened {0}: replayed {1} logs into {2} keys, writing log {3}",
-                    dir, logNumbers.size(), mem.size(), newLogNumber);
-            return new LsmStore(dir, options, lock, mem, log);
+            LsmStore store = new LsmStore(dir, options, stats, lock, versions, tables, log);
+            store.deleteObsoleteFiles();
+            LOG.log(Level.DEBUG, "opened {0}: replayed {1} logs, {2} tables, writing log {3}",
+                    dir, logs.size(), versions.current().totalFiles(), newLogNumber);
+            return store;
         } catch (IOException | RuntimeException e) {
             closeQuietly(log, e);
+            closeQuietly(tables, e);
             closeQuietly(lock, e);
             throw e;
         }
     }
 
-    private static List<Long> logNumbers(Env env, Path dir) throws IOException {
-        List<Long> numbers = new ArrayList<>();
+    private static List<ParsedName> storeFiles(Env env, Path dir) throws IOException {
+        List<ParsedName> names = new ArrayList<>();
         for (Path file : env.list(dir)) {
-            FileNames.parse(file.getFileName().toString())
-                    .filter(name -> name.type() == FileType.LOG)
-                    .map(ParsedName::number)
-                    .ifPresent(numbers::add);
+            FileNames.parse(file.getFileName().toString()).ifPresent(names::add);
         }
-        numbers.sort(null);
-        return numbers;
+        return names;
     }
 
-    /**
-     * Applies every record of one log to {@code mem}. A torn tail is expected only in the newest log
-     * (the one being written when the process stopped) and is truncated so it can't reappear in an
-     * older log later. Damage anywhere else is corruption.
-     */
-    private static void replay(Env env, Path path, boolean newest, Options options, MemTable mem)
-            throws IOException {
-        LogReader reader = LogReader.open(env, path, options.paranoidChecks());
-        for (byte[] record; (record = reader.next()) != null; ) {
-            WriteBatch.decode(record).forEach(new WriteBatch.Handler() {
-                @Override
-                public void put(byte[] key, byte[] value) {
-                    mem.put(key, value);
-                }
+    /** Replays logs into a memtable during open, flushing it to level 0 whenever it fills. */
+    private static final class Recovery {
+        final Env env;
+        final Path dir;
+        final Options options;
+        final VersionSet versions;
+        final Stats stats;
+        final VersionEdit edit = new VersionEdit();
+        MemTable mem = new MemTable();
 
-                @Override
-                public void delete(byte[] key) {
-                    mem.delete(key);
+        Recovery(Env env, Path dir, Options options, VersionSet versions, Stats stats) {
+            this.env = env;
+            this.dir = dir;
+            this.options = options;
+            this.versions = versions;
+            this.stats = stats;
+        }
+
+        void replay(Path path, boolean newest) throws IOException {
+            LogReader reader = LogReader.open(env, path, options.paranoidChecks());
+            for (byte[] record; (record = reader.next()) != null; ) {
+                applyTo(mem, WriteBatch.decode(record));
+                if (mem.approximateBytes() >= options.memtableSize()) {
+                    flush();
                 }
-            });
-        }
-        if (reader.skippedBytes() > 0) {
-            LOG.log(Level.WARNING, "{0}: skipped {1} corrupt bytes (paranoidChecks is off)",
-                    path.getFileName(), reader.skippedBytes());
-        }
-        if (reader.stopReason() == LogReader.Stop.END_OF_FILE) {
-            return;
-        }
-        String problem = "%s: bad record (%s) at offset %d".formatted(
-                path.getFileName(), reader.stopReason(), reader.lastGoodOffset());
-        if (!newest) {
-            if (options.paranoidChecks()) {
-                throw new CorruptionException(problem + " in a log that is not the newest");
             }
-            LOG.log(Level.WARNING, "{0} in a log that is not the newest; ignoring the rest of it", problem);
-            return;
+            if (reader.skippedBytes() > 0) {
+                LOG.log(Level.WARNING, "{0}: skipped {1} corrupt bytes (paranoidChecks is off)",
+                        path.getFileName(), reader.skippedBytes());
+            }
+            if (reader.stopReason() == LogReader.Stop.END_OF_FILE) {
+                return;
+            }
+            String problem = "%s: bad record (%s) at offset %d".formatted(
+                    path.getFileName(), reader.stopReason(), reader.lastGoodOffset());
+            if (!newest) {
+                if (options.paranoidChecks()) {
+                    throw new CorruptionException(problem + " in a log that is not the newest");
+                }
+                LOG.log(Level.WARNING, "{0} in a log that is not the newest; ignoring the rest of it", problem);
+                return;
+            }
+            LOG.log(Level.INFO, "{0}: truncating the torn tail", problem);
+            env.truncate(path, reader.lastGoodOffset());
         }
-        LOG.log(Level.INFO, "{0}: truncating the torn tail", problem);
-        env.truncate(path, reader.lastGoodOffset());
+
+        void flush() throws IOException {
+            if (mem.isEmpty()) {
+                return;
+            }
+            FileMeta meta = writeLevel0Table(env, dir, options, versions.newFileNumber(), mem);
+            edit.addFile(0, meta);
+            stats.recordFlush(meta.size());
+            mem = new MemTable();
+        }
+    }
+
+    /** Writes {@code table}'s entries, tombstones included, as table number {@code number}. */
+    private static FileMeta writeLevel0Table(Env env, Path dir, Options options, long number, MemTable table)
+            throws IOException {
+        TableBuilder builder = TableBuilder.create(env, FileNames.tableFile(dir, number), number, options);
+        try {
+            MemTableIterator it = table.iterator();
+            for (it.seekToFirst(); it.isValid(); it.next()) {
+                builder.add(it.key(), it.value());
+            }
+            return builder.finish();
+        } catch (IOException | RuntimeException e) {
+            try {
+                builder.abandon();
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
+        }
+    }
+
+    private static void applyTo(MemTable table, WriteBatch batch) {
+        batch.forEach(new WriteBatch.Handler() {
+            @Override
+            public void put(byte[] key, byte[] value) {
+                table.put(key, value);
+            }
+
+            @Override
+            public void delete(byte[] key) {
+                table.delete(key);
+            }
+        });
     }
 
     @Override
@@ -178,7 +275,7 @@ public final class LsmStore implements KvStore {
         Objects.requireNonNull(writeOptions, "writeOptions");
         int[] counts = validate(batch);
         ensureOpen();
-        throwIfWalFailed();
+        throwIfFailed();
         writeQueue.write(batch, writeOptions.sync() || options.syncPolicy().syncsEveryWrite());
         for (int i = 0; i < counts[0]; i++) {
             stats.recordPut();
@@ -217,19 +314,47 @@ public final class LsmStore implements KvStore {
     public byte[] get(byte[] key) throws IOException {
         validateKey(key);
         ensureOpen();
-        Value value;
+        stats.recordGet();
+        MemTable immutable;
+        Version version;
         memLock.readLock().lock();
         try {
-            value = mem.get(key);
+            Value value = mem.get(key);
+            if (value != null) {
+                stats.recordGetFromMemtable();
+                return valueOf(value);
+            }
+            // Read imm before the version: a flush installs the new version before clearing imm, so
+            // whoever sees imm cleared also sees the table that replaced it.
+            immutable = imm;
+            version = versions.current();
         } finally {
             memLock.readLock().unlock();
         }
-        stats.recordGet();
-        if (value == null) {
-            stats.recordGetMiss();
-            return null;
+        if (immutable != null) {
+            Value value = immutable.get(key);
+            if (value != null) {
+                stats.recordGetFromImmutable();
+                return valueOf(value);
+            }
         }
-        stats.recordGetFromMemtable();
+        for (int level = 0; level < version.numLevels(); level++) {
+            for (FileMeta file : version.files(level)) {
+                if (!file.mayContain(key)) {
+                    continue;
+                }
+                Value value = tableCache.get(file.number()).get(key);
+                if (value != null) {
+                    stats.recordGetFromLevel(level);
+                    return valueOf(value);
+                }
+            }
+        }
+        stats.recordGetMiss();
+        return null;
+    }
+
+    private static byte[] valueOf(Value value) {
         return value.tombstone() ? null : value.bytes().clone();
     }
 
@@ -238,8 +363,21 @@ public final class LsmStore implements KvStore {
         ensureOpen();
         List<KvEntry> entries = new ArrayList<>();
         memLock.readLock().lock();
-        try (RangeIterator range = new RangeIterator(mem.iterator(), startInclusive, endExclusive)) {
-            range.forEachRemaining(entries::add);
+        try {
+            List<InternalIterator> sources = new ArrayList<>();
+            sources.add(mem.iterator());
+            if (imm != null) {
+                sources.add(imm.iterator());
+            }
+            Version version = versions.current();
+            for (int level = 0; level < version.numLevels(); level++) {
+                for (FileMeta file : version.files(level)) {
+                    sources.add(tableCache.get(file.number()).iterator());
+                }
+            }
+            try (RangeIterator range = new RangeIterator(new MergingIterator(sources), startInclusive, endExclusive)) {
+                range.forEachRemaining(entries::add);
+            }
         } finally {
             memLock.readLock().unlock();
         }
@@ -250,7 +388,7 @@ public final class LsmStore implements KvStore {
     @Override
     public void syncWal() throws IOException {
         ensureOpen();
-        throwIfWalFailed();
+        throwIfFailed();
         syncLog();
     }
 
@@ -259,10 +397,26 @@ public final class LsmStore implements KvStore {
         return stats;
     }
 
+    /** Flushes the memtable to a level-0 table now, if it holds anything. For tests. */
+    public void flushForTesting() throws IOException {
+        ensureOpen();
+        writeQueue.exclusive(() -> {
+            throwIfFailed();
+            if (!mem.isEmpty()) {
+                rotateAndFlush();
+            }
+        });
+    }
+
+    /** Returns the current table layout. For tests and tools. */
+    public Version versionForTesting() {
+        return versions.current();
+    }
+
     /**
-     * Waits for queued writes, syncs and closes the log, and releases the directory lock. After a
-     * log failure the final sync is skipped: the log's state is unknown, and the failure was already
-     * reported to the writers involved.
+     * Waits for queued writes, syncs and closes the log, flushes the memtable so the next open has
+     * nothing to replay, and releases the directory lock. After a write failure the sync and flush
+     * are skipped: recovery will replay whatever reached the log.
      */
     @Override
     public void close() throws IOException {
@@ -282,7 +436,7 @@ public final class LsmStore implements KvStore {
             writeQueue.close(() -> {
                 walLock.lock();
                 try {
-                    if (walFailure == null) {
+                    if (writeFailure == null) {
                         log.sync();
                         stats.recordWalSync();
                     }
@@ -290,17 +444,24 @@ public final class LsmStore implements KvStore {
                 } finally {
                     walLock.unlock();
                 }
+                if (writeFailure == null && !mem.isEmpty()) {
+                    swapMemtables();
+                    // No new log: every log below this fresh number is now obsolete.
+                    flushImmutable(versions.newFileNumber());
+                }
             });
         } catch (IOException e) {
             failure = e;
         }
-        try {
-            dirLock.close();
-        } catch (IOException e) {
-            if (failure == null) {
-                failure = e;
-            } else {
-                failure.addSuppressed(e);
+        for (AutoCloseable resource : List.<AutoCloseable>of(tableCache, dirLock)) {
+            try {
+                resource.close();
+            } catch (Exception e) {
+                if (failure == null) {
+                    failure = e instanceof IOException io ? io : new IOException(e);
+                } else {
+                    failure.addSuppressed(e);
+                }
             }
         }
         LOG.log(Level.DEBUG, "closed {0}", dir);
@@ -309,12 +470,15 @@ public final class LsmStore implements KvStore {
         }
     }
 
-    /** The group-commit leader's work: log first, then memtable. */
+    /** The group-commit leader's work: make room, then log first and memtable second. */
     private final class Committer implements WriteQueue.Committer {
 
         @Override
         public void makeRoomForWrite() throws IOException {
-            throwIfWalFailed();
+            throwIfFailed();
+            if (mem.approximateBytes() >= options.memtableSize()) {
+                rotateAndFlush();
+            }
         }
 
         @Override
@@ -322,7 +486,7 @@ public final class LsmStore implements KvStore {
             byte[] record = group.encode();
             walLock.lock();
             try {
-                throwIfWalFailed();
+                throwIfFailed();
                 log.addRecord(record);
                 stats.recordWalRecord(record.length + FramedRecord.HEADER_BYTES);
                 CrashPoints.hit("wal.after-append");
@@ -332,7 +496,7 @@ public final class LsmStore implements KvStore {
                     CrashPoints.hit("wal.after-sync");
                 }
             } catch (IOException e) {
-                walFailure = e;
+                writeFailure = e;
                 throw e;
             } finally {
                 walLock.unlock();
@@ -340,19 +504,93 @@ public final class LsmStore implements KvStore {
 
             memLock.writeLock().lock();
             try {
-                group.forEach(new WriteBatch.Handler() {
-                    @Override
-                    public void put(byte[] key, byte[] value) {
-                        mem.put(key, value);
-                    }
-
-                    @Override
-                    public void delete(byte[] key) {
-                        mem.delete(key);
-                    }
-                });
+                applyTo(mem, group);
             } finally {
                 memLock.writeLock().unlock();
+            }
+        }
+    }
+
+    /**
+     * Starts a new log, freezes the memtable and flushes it. Runs with the write queue held (as the
+     * commit leader or an exclusive action), so no commit overlaps it.
+     */
+    private void rotateAndFlush() throws IOException {
+        try {
+            long newLogNumber = versions.newFileNumber();
+            LogWriter newLog = new LogWriter(env.newWritableFile(FileNames.logFile(dir, newLogNumber)));
+            try {
+                env.syncDir(dir);
+                walLock.lock();
+                try {
+                    log.sync();
+                    stats.recordWalSync();
+                    log.close();
+                    log = newLog;
+                } finally {
+                    walLock.unlock();
+                }
+            } catch (IOException | RuntimeException e) {
+                closeQuietly(newLog, e);
+                throw e;
+            }
+            swapMemtables();
+            flushImmutable(newLogNumber);
+        } catch (IOException e) {
+            writeFailure = e;
+            throw e;
+        }
+    }
+
+    private void swapMemtables() {
+        memLock.writeLock().lock();
+        try {
+            imm = mem;
+            mem = new MemTable();
+        } finally {
+            memLock.writeLock().unlock();
+        }
+    }
+
+    /**
+     * Writes the immutable memtable as a level-0 table and installs it with {@code logNumberAfter},
+     * the first log whose contents are not in any table. The order is what makes a crash at any point
+     * safe: table written and synced, then the MANIFEST that refers to it, then the old logs deleted.
+     */
+    private void flushImmutable(long logNumberAfter) throws IOException {
+        FileMeta meta = writeLevel0Table(env, dir, options, versions.newFileNumber(), imm);
+        CrashPoints.hit("flush.after-table-write");
+        versions.logAndApply(new VersionEdit().addFile(0, meta).setLogNumber(logNumberAfter));
+        CrashPoints.hit("flush.after-manifest");
+        memLock.writeLock().lock();
+        try {
+            imm = null;
+        } finally {
+            memLock.writeLock().unlock();
+        }
+        stats.recordFlush(meta.size());
+        deleteObsoleteFiles();
+    }
+
+    /**
+     * Deletes logs older than the MANIFEST's log number (their contents are in tables) and tables the
+     * MANIFEST doesn't list (left by a crash between writing a table and recording it).
+     */
+    private void deleteObsoleteFiles() throws IOException {
+        Set<Long> live = new HashSet<>();
+        versions.current().allFiles().forEach(f -> live.add(f.file().number()));
+        long oldestNeededLog = versions.logNumber();
+        for (Path path : env.list(dir)) {
+            Optional<ParsedName> name = FileNames.parse(path.getFileName().toString());
+            if (name.isEmpty()) {
+                continue;
+            }
+            ParsedName n = name.get();
+            if (n.type() == FileType.LOG && n.number() < oldestNeededLog) {
+                env.delete(path);
+            } else if (n.type() == FileType.TABLE && !live.contains(n.number())) {
+                tableCache.evict(n.number());
+                env.delete(path);
             }
         }
     }
@@ -360,11 +598,11 @@ public final class LsmStore implements KvStore {
     private void syncLog() throws IOException {
         walLock.lock();
         try {
-            throwIfWalFailed();
+            throwIfFailed();
             log.sync();
             stats.recordWalSync();
         } catch (IOException e) {
-            walFailure = e;
+            writeFailure = e;
             throw e;
         } finally {
             walLock.unlock();
@@ -379,7 +617,7 @@ public final class LsmStore implements KvStore {
                 } catch (InterruptedException e) {
                     return;
                 }
-                if (closed.get() || walFailure != null) {
+                if (closed.get() || writeFailure != null) {
                     return;
                 }
                 try {
@@ -398,10 +636,10 @@ public final class LsmStore implements KvStore {
         }
     }
 
-    private void throwIfWalFailed() throws IOException {
-        IOException failure = walFailure;
+    private void throwIfFailed() throws IOException {
+        IOException failure = writeFailure;
         if (failure != null) {
-            throw new IOException("writes are disabled after a write-ahead log failure: " + failure.getMessage(), failure);
+            throw new IOException("writes are disabled after a failure: " + failure.getMessage(), failure);
         }
     }
 
@@ -435,7 +673,7 @@ public final class LsmStore implements KvStore {
         }
     }
 
-    /** Iterates entries a scan copied out of the memtable while holding the read lock. */
+    /** Iterates entries a scan copied out while holding the memtable read lock. */
     private static final class SnapshotIterator implements KvIterator {
         private Iterator<KvEntry> entries;
 

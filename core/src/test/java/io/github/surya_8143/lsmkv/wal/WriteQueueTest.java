@@ -132,6 +132,31 @@ class WriteQueueTest {
     }
 
     @Test
+    void anExclusiveActionRunsBetweenGroupsAndIsNeverMerged() throws Exception {
+        RecordingCommitter committer = new RecordingCommitter();
+        committer.blockFirstCommit();
+        WriteQueue queue = new WriteQueue(committer);
+        Future<?> a = writeAsync(queue, batch("a"), false);
+        waitFor(() -> committer.commitsStarted.get() == 1);
+        Future<?> b = writeAsync(queue, batch("b"), false);
+        waitFor(() -> queue.queuedForTesting() == 2);
+        Future<?> action = pool.submit(() -> {
+            queue.exclusive(() -> committer.commits.add("exclusive after " + committer.commits.size()));
+            return null;
+        });
+        waitFor(() -> queue.queuedForTesting() == 3);
+        Future<?> c = writeAsync(queue, batch("c"), false);
+        waitFor(() -> queue.queuedForTesting() == 4);
+
+        committer.releaseFirstCommit();
+        for (Future<?> f : List.of(a, b, action, c)) {
+            f.get(10, TimeUnit.SECONDS);
+        }
+        assertThat(committer.commits).containsExactly("[a] sync=false", "[b] sync=false",
+                "exclusive after 2", "[c] sync=false");
+    }
+
+    @Test
     void closeWaitsForQueuedWritesThenRejectsNewOnes() throws Exception {
         RecordingCommitter committer = new RecordingCommitter();
         committer.blockFirstCommit();

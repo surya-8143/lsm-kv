@@ -93,8 +93,9 @@ class PowerLossTest {
         return LsmStore.open(dir, options(policy));
     }
 
+    /** A 64 KiB memtable: each scenario still flushes several times, so power loss also hits tables and the MANIFEST. */
     private Options options(SyncPolicy policy) {
-        return Options.forTesting().toBuilder().syncPolicy(policy).env(env).build();
+        return Options.forTesting().toBuilder().memtableSize(64 * 1024).syncPolicy(policy).env(env).build();
     }
 
     private static void writeRange(LsmStore store, long from, long to) throws IOException {

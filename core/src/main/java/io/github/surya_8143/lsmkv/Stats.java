@@ -29,6 +29,8 @@ public final class Stats {
     private final LongAdder walRecords = new LongAdder();
     private final LongAdder walBytes = new LongAdder();
     private final LongAdder walSyncs = new LongAdder();
+    private final LongAdder flushes = new LongAdder();
+    private final LongAdder flushBytes = new LongAdder();
 
     /** Creates zeroed counters. */
     public Stats() {
@@ -95,6 +97,22 @@ public final class Stats {
     /** fsyncs of the write-ahead log. */
     public long walSyncs() {
         return walSyncs.sum();
+    }
+
+    /** Memtables flushed to level-0 tables. */
+    public long flushes() {
+        return flushes.sum();
+    }
+
+    /** Bytes of tables written by flushes. */
+    public long flushBytes() {
+        return flushBytes.sum();
+    }
+
+    /** Records one flush that wrote a table of {@code bytes} bytes. */
+    public void recordFlush(long bytes) {
+        flushes.increment();
+        flushBytes.add(bytes);
     }
 
     /** Records one log record of {@code bytes} bytes. */
@@ -170,6 +188,8 @@ public final class Stats {
         out.put("wal_records", walRecords());
         out.put("wal_bytes", walBytes());
         out.put("wal_syncs", walSyncs());
+        out.put("flushes", flushes());
+        out.put("flush_bytes", flushBytes());
         return out;
     }
 

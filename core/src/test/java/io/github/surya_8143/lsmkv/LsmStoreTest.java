@@ -200,6 +200,9 @@ class LsmStoreTest {
 
     @Test
     void concurrentWritersAndReadersSeeConsistentData() throws Exception {
+        // A 32 KiB memtable: flushes happen while readers run, without piling up hundreds of tables.
+        store.close();
+        store = LsmStore.open(dir, Options.forTesting().toBuilder().memtableSize(32 * 1024).build());
         int writers = 4;
         int perWriter = 2_000;
         try (ExecutorService pool = Executors.newFixedThreadPool(writers + 2)) {
