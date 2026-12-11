@@ -1,0 +1,148 @@
+package io.github.surya_8143.lsmkv;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.atomic.LongAdder;
+
+/**
+ * Live counters describing a store's activity since it was opened.
+ *
+ * <p>Counters are {@link LongAdder}s: many threads can increment them without contending on one
+ * memory location, at the cost of a slightly more expensive read. Reads are not a consistent
+ * snapshot across counters.
+ *
+ * <p>Every {@code get} is counted once in {@link #gets()} and once in exactly one "answered by"
+ * counter: the layer that knew the key (as a value or a tombstone), or {@link #getMisses()} if no
+ * layer did. The {@code record*} methods are for the store's internals, not for applications.
+ */
+public final class Stats {
+
+    private final LongAdder puts = new LongAdder();
+    private final LongAdder deletes = new LongAdder();
+    private final LongAdder writeBatches = new LongAdder();
+    private final LongAdder gets = new LongAdder();
+    private final LongAdder getsFromMemtable = new LongAdder();
+    private final LongAdder getsFromImmutable = new LongAdder();
+    private final LongAdder[] getsFromLevel = new LongAdder[Options.MAX_LEVELS_LIMIT];
+    private final LongAdder getMisses = new LongAdder();
+    private final LongAdder scans = new LongAdder();
+
+    /** Creates zeroed counters. */
+    public Stats() {
+        for (int i = 0; i < getsFromLevel.length; i++) {
+            getsFromLevel[i] = new LongAdder();
+        }
+    }
+
+    /** Put operations applied, including those inside batches. */
+    public long puts() {
+        return puts.sum();
+    }
+
+    /** Delete operations applied, including those inside batches. */
+    public long deletes() {
+        return deletes.sum();
+    }
+
+    /** Calls to {@code write}, {@code put} or {@code delete}; each applies one batch. */
+    public long writeBatches() {
+        return writeBatches.sum();
+    }
+
+    /** Calls to {@code get}. */
+    public long gets() {
+        return gets.sum();
+    }
+
+    /** Gets answered by the active memtable. */
+    public long getsFromMemtable() {
+        return getsFromMemtable.sum();
+    }
+
+    /** Gets answered by the immutable memtable waiting to be flushed. */
+    public long getsFromImmutable() {
+        return getsFromImmutable.sum();
+    }
+
+    /** Gets answered by a table on {@code level}. */
+    public long getsFromLevel(int level) {
+        return getsFromLevel[level].sum();
+    }
+
+    /** Gets for keys no layer knew. */
+    public long getMisses() {
+        return getMisses.sum();
+    }
+
+    /** Calls to {@code scan}. */
+    public long scans() {
+        return scans.sum();
+    }
+
+    /** Records one applied put. */
+    public void recordPut() {
+        puts.increment();
+    }
+
+    /** Records one applied delete. */
+    public void recordDelete() {
+        deletes.increment();
+    }
+
+    /** Records one applied batch. */
+    public void recordWriteBatch() {
+        writeBatches.increment();
+    }
+
+    /** Records a call to {@code get}. */
+    public void recordGet() {
+        gets.increment();
+    }
+
+    /** Records a get answered by the active memtable. */
+    public void recordGetFromMemtable() {
+        getsFromMemtable.increment();
+    }
+
+    /** Records a get answered by the immutable memtable. */
+    public void recordGetFromImmutable() {
+        getsFromImmutable.increment();
+    }
+
+    /** Records a get answered by a table on {@code level}. */
+    public void recordGetFromLevel(int level) {
+        getsFromLevel[level].increment();
+    }
+
+    /** Records a get no layer could answer. */
+    public void recordGetMiss() {
+        getMisses.increment();
+    }
+
+    /** Records a call to {@code scan}. */
+    public void recordScan() {
+        scans.increment();
+    }
+
+    /** Returns every counter by a snake_case name, in a stable order, for printing and {@code INFO}. */
+    public Map<String, Long> snapshot() {
+        Map<String, Long> out = new LinkedHashMap<>();
+        out.put("puts", puts());
+        out.put("deletes", deletes());
+        out.put("write_batches", writeBatches());
+        out.put("gets", gets());
+        out.put("gets_from_memtable", getsFromMemtable());
+        out.put("gets_from_immutable", getsFromImmutable());
+        for (int level = 0; level < getsFromLevel.length; level++) {
+            out.put("gets_from_l" + level, getsFromLevel(level));
+        }
+        out.put("get_misses", getMisses());
+        out.put("scans", scans());
+        return out;
+    }
+
+    @Override
+    public String toString() {
+        return "Stats" + snapshot();
+    }
+}
