@@ -88,17 +88,26 @@ class LogTest {
             byte[] damaged = log.clone();
             damaged[offset] ^= (byte) 0xFF;
             int damagedRecord = recordIndexAt(offset);
+            boolean lastRecord = damagedRecord == records.size() - 1;
             List<byte[]> intact = records.subList(0, damagedRecord);
 
-            // Lenient: stop at the damage, keeping exactly the records before it.
+            // Lenient: lose only the damaged record. Damage at the very end looks like a torn tail.
+            List<byte[]> allButDamaged = new ArrayList<>(records);
+            allButDamaged.remove(damagedRecord);
             LogReader lenient = new LogReader(damaged, "flip", false);
-            assertThat(readAll(lenient)).as("flip at %d", offset).containsExactlyElementsOf(intact);
-            assertThat(lenient.stopReason()).isNotEqualTo(Stop.END_OF_FILE);
+            assertThat(readAll(lenient)).as("flip at %d", offset).containsExactlyElementsOf(allButDamaged);
+            if (lastRecord) {
+                assertThat(lenient.stopReason()).isNotEqualTo(Stop.END_OF_FILE);
+                assertThat(lenient.skippedBytes()).isZero();
+            } else {
+                assertThat(lenient.stopReason()).isEqualTo(Stop.END_OF_FILE);
+                assertThat(lenient.skippedBytes()).isEqualTo(FramedRecord.HEADER_BYTES + records.get(damagedRecord).length);
+            }
 
             // Paranoid: damage followed by valid records is corruption, not a torn tail.
             LogReader paranoid = new LogReader(damaged, "flip", true);
             List<byte[]> read = new ArrayList<>();
-            if (damagedRecord < records.size() - 1) {
+            if (!lastRecord) {
                 assertThatThrownBy(() -> {
                     for (byte[] r; (r = paranoid.next()) != null; ) {
                         read.add(r);

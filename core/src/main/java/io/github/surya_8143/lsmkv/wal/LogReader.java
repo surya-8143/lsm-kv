@@ -23,11 +23,13 @@ import java.util.Arrays;
  *   <li><strong>Real corruption:</strong> bytes changed after they were written (a disk or software
  *       bug). Silently dropping every later record would lose acknowledged writes.</li>
  * </ul>
- * In <em>paranoid</em> mode the reader tells them apart: after a bad record it scans the rest of the
- * file, at every byte offset, for a complete frame with a valid checksum. A torn write can only be
- * the last thing in the file, so finding one means corruption and the reader throws
- * {@link CorruptionException}. Otherwise it stops and reports why ({@link #stopReason()}) and where
- * the valid prefix ends ({@link #lastGoodOffset()}), so recovery can truncate the tail.
+ * The reader tells them apart: after a bad record it scans the rest of the file, at every byte
+ * offset, for a complete frame with a valid checksum. A torn write can only be the last thing in the
+ * file, so if nothing valid follows, the reader stops and reports why ({@link #stopReason()}) and
+ * where the valid prefix ends ({@link #lastGoodOffset()}), so recovery can truncate the tail. If a
+ * valid frame does follow, the damage is real corruption: in <em>paranoid</em> mode the reader throws
+ * {@link CorruptionException}; otherwise it skips to that frame, counts the skipped bytes
+ * ({@link #skippedBytes()}) and keeps reading, so one damaged record never hides later ones.
  *
  * <p>Known limitation: if a payload itself contains bytes forming a valid frame (an application
  * storing log records as values, say), a torn write of that record can look like corruption.
@@ -56,6 +58,7 @@ public final class LogReader {
     private final boolean paranoid;
     private int offset;
     private Stop stop;
+    private long skippedBytes;
 
     /** Creates a reader over {@code data}, a whole log file named {@code name} (for error messages). */
     public LogReader(byte[] data, String name, boolean paranoid) {
@@ -84,40 +87,47 @@ public final class LogReader {
      * @throws CorruptionException in paranoid mode, if a bad record is followed by a valid one
      */
     public byte[] next() throws CorruptionException {
-        if (stop != null) {
-            return null;
-        }
-        int remaining = data.length - offset;
-        if (remaining == 0) {
-            stop = Stop.END_OF_FILE;
-            return null;
-        }
-        Stop problem;
-        if (remaining < FramedRecord.HEADER_BYTES) {
-            problem = Stop.TRUNCATED_HEADER;
-        } else {
-            long length = Integer.toUnsignedLong(Coding.getU32(data, offset + 4));
-            if (length > FramedRecord.MAX_PAYLOAD_BYTES) {
-                problem = Stop.BAD_LENGTH;
-            } else if (FramedRecord.HEADER_BYTES + length > remaining) {
-                problem = Stop.TRUNCATED_RECORD;
-            } else if (!FramedRecord.checksumMatches(data, offset, (int) length)) {
-                problem = Stop.BAD_CHECKSUM;
-            } else {
-                int start = offset + FramedRecord.HEADER_BYTES;
-                offset = start + (int) length;
-                return Arrays.copyOfRange(data, start, offset);
+        while (stop == null) {
+            int remaining = data.length - offset;
+            if (remaining == 0) {
+                stop = Stop.END_OF_FILE;
+                return null;
             }
-        }
-        stop = problem;
-        if (paranoid) {
+            Stop problem;
+            if (remaining < FramedRecord.HEADER_BYTES) {
+                problem = Stop.TRUNCATED_HEADER;
+            } else {
+                long length = Integer.toUnsignedLong(Coding.getU32(data, offset + 4));
+                if (length > FramedRecord.MAX_PAYLOAD_BYTES) {
+                    problem = Stop.BAD_LENGTH;
+                } else if (FramedRecord.HEADER_BYTES + length > remaining) {
+                    problem = Stop.TRUNCATED_RECORD;
+                } else if (!FramedRecord.checksumMatches(data, offset, (int) length)) {
+                    problem = Stop.BAD_CHECKSUM;
+                } else {
+                    int start = offset + FramedRecord.HEADER_BYTES;
+                    offset = start + (int) length;
+                    return Arrays.copyOfRange(data, start, offset);
+                }
+            }
             int later = findValidFrame(offset + 1);
-            if (later >= 0) {
+            if (later < 0) {
+                stop = problem;
+            } else if (paranoid) {
+                stop = problem;
                 throw new CorruptionException("%s: bad record (%s) at offset %d is followed by a valid record at offset %d"
                         .formatted(name, problem, offset, later));
+            } else {
+                skippedBytes += later - offset;
+                offset = later;
             }
         }
         return null;
+    }
+
+    /** Returns how many corrupt bytes a non-paranoid reader skipped to reach later valid records. */
+    public long skippedBytes() {
+        return skippedBytes;
     }
 
     /** Returns why reading stopped, or {@code null} if it hasn't. */

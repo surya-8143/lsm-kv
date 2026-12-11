@@ -30,9 +30,13 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** Tests of the test kit itself: the oracle must generate what it promises and catch real bugs. */
 class OracleModelTest {
+
+    @TempDir
+    Path dir;
 
     @Test
     void keySpaceHas200DistinctKeysOfEveryKind() {
@@ -66,7 +70,7 @@ class OracleModelTest {
                 new Get(utf8("a")),
                 new Get(utf8("b")),
                 new Scan(null, null, 10));
-        try (LsmStore store = LsmStore.open(Path.of("unused"), Options.forTesting())) {
+        try (LsmStore store = LsmStore.open(dir, Options.forTesting())) {
             OracleModel.run(ops, target(store));
         }
     }
@@ -74,7 +78,7 @@ class OracleModelTest {
     @Test
     void catchesALostDelete() throws IOException {
         List<Op> ops = List.of(new Put(utf8("k"), utf8("v")), new Delete(utf8("k")), new Get(utf8("k")));
-        try (LsmStore real = LsmStore.open(Path.of("unused"), Options.forTesting())) {
+        try (LsmStore real = LsmStore.open(dir, Options.forTesting())) {
             KvStore ignoresDeletes = new ForwardingStore(real) {
                 @Override
                 public void delete(byte[] key) {}
@@ -88,7 +92,7 @@ class OracleModelTest {
     void catchesAScanThatIgnoresItsEndBound() throws IOException {
         List<Op> ops = List.of(new Put(utf8("a"), utf8("1")), new Put(utf8("b"), utf8("2")),
                 new Scan(null, utf8("b"), 10));
-        try (LsmStore real = LsmStore.open(Path.of("unused"), Options.forTesting())) {
+        try (LsmStore real = LsmStore.open(dir, Options.forTesting())) {
             KvStore unbounded = new ForwardingStore(real) {
                 @Override
                 public KvIterator scan(byte[] start, byte[] end) throws IOException {
@@ -103,7 +107,7 @@ class OracleModelTest {
     @Test
     void catchesALostBatchInTheFinalScan() throws IOException {
         List<Op> ops = List.of(new Batch(List.of(new Put(utf8("a"), utf8("1")))));
-        try (LsmStore real = LsmStore.open(Path.of("unused"), Options.forTesting())) {
+        try (LsmStore real = LsmStore.open(dir, Options.forTesting())) {
             KvStore dropsBatches = new ForwardingStore(real) {
                 @Override
                 public void write(WriteBatch batch) {}

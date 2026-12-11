@@ -26,6 +26,9 @@ public final class Stats {
     private final LongAdder[] getsFromLevel = new LongAdder[Options.MAX_LEVELS_LIMIT];
     private final LongAdder getMisses = new LongAdder();
     private final LongAdder scans = new LongAdder();
+    private final LongAdder walRecords = new LongAdder();
+    private final LongAdder walBytes = new LongAdder();
+    private final LongAdder walSyncs = new LongAdder();
 
     /** Creates zeroed counters. */
     public Stats() {
@@ -77,6 +80,32 @@ public final class Stats {
     /** Calls to {@code scan}. */
     public long scans() {
         return scans.sum();
+    }
+
+    /** Records appended to the write-ahead log; with group commit, one record can hold many batches. */
+    public long walRecords() {
+        return walRecords.sum();
+    }
+
+    /** Bytes appended to the write-ahead log, framing included. */
+    public long walBytes() {
+        return walBytes.sum();
+    }
+
+    /** fsyncs of the write-ahead log. */
+    public long walSyncs() {
+        return walSyncs.sum();
+    }
+
+    /** Records one log record of {@code bytes} bytes. */
+    public void recordWalRecord(long bytes) {
+        walRecords.increment();
+        walBytes.add(bytes);
+    }
+
+    /** Records one log fsync. */
+    public void recordWalSync() {
+        walSyncs.increment();
     }
 
     /** Records one applied put. */
@@ -138,6 +167,9 @@ public final class Stats {
         }
         out.put("get_misses", getMisses());
         out.put("scans", scans());
+        out.put("wal_records", walRecords());
+        out.put("wal_bytes", walBytes());
+        out.put("wal_syncs", walSyncs());
         return out;
     }
 

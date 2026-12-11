@@ -3,6 +3,8 @@ package io.github.surya_8143.lsmkv;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.surya_8143.lsmkv.env.NioEnv;
+import io.github.surya_8143.lsmkv.wal.SyncPolicy;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
@@ -33,6 +35,8 @@ class OptionsTest {
         assertThat(o.maxKeySize()).isEqualTo(16 * KIB);
         assertThat(o.maxValueSize()).isEqualTo(4 * MIB);
         assertThat(o.paranoidChecks()).isTrue();
+        assertThat(o.syncPolicy()).isEqualTo(SyncPolicy.EVERY_WRITE);
+        assertThat(o.env()).isSameAs(NioEnv.INSTANCE);
     }
 
     @Test
@@ -49,6 +53,13 @@ class OptionsTest {
         assertThat(o.maxValueSize()).isEqualTo(4 * MIB);
         assertThat(o.l0CompactionTrigger()).isEqualTo(4);
         assertThat(o.maxLevels()).isEqualTo(7);
+        assertThat(o.syncPolicy()).isEqualTo(SyncPolicy.EVERY_WRITE);
+    }
+
+    @Test
+    void syncPolicyAndEnvAreRequired() {
+        assertThatThrownBy(() -> Options.builder().syncPolicy(null).build()).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> Options.builder().env(null).build()).isInstanceOf(NullPointerException.class);
     }
 
     @Test

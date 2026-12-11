@@ -3,6 +3,9 @@ package io.github.surya_8143.lsmkv;
 import io.github.surya_8143.lsmkv.testkit.OracleModel;
 import io.github.surya_8143.lsmkv.testkit.OracleModel.Capability;
 import io.github.surya_8143.lsmkv.testkit.OracleModel.Op;
+import io.github.surya_8143.lsmkv.testkit.StoreTarget;
+import io.github.surya_8143.lsmkv.testkit.TempDirs;
+import io.github.surya_8143.lsmkv.wal.SyncPolicy;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.EnumSet;
@@ -18,33 +21,22 @@ import net.jqwik.api.Provide;
  */
 class LsmStoreOracleTest {
 
-    /** Phase 1: the store is in memory only, so there is nothing to reopen, flush or compact. */
-    private static final EnumSet<Capability> CAPABILITIES = EnumSet.noneOf(Capability.class);
+    /** Phase 2: the write-ahead log makes reopening meaningful; flush and compaction come later. */
+    private static final EnumSet<Capability> CAPABILITIES = EnumSet.of(Capability.REOPEN);
+
+    /**
+     * fsync doesn't change what a live store or a cleanly reopened store returns, so skip it here for
+     * speed; durability under crashes and power loss has its own tests.
+     */
+    private static final Options OPTIONS = Options.forTesting().toBuilder().syncPolicy(SyncPolicy.NONE).build();
 
     @Property
     void behavesLikeATreeMap(@ForAll("operations") List<Op> ops) throws IOException {
-        try (LsmStore store = LsmStore.open(Path.of("unused-in-phase-1"), Options.forTesting())) {
-            OracleModel.run(ops, new OracleModel.Target() {
-                @Override
-                public KvStore store() {
-                    return store;
-                }
-
-                @Override
-                public void reopen() {
-                    throw new UnsupportedOperationException("not supported until Phase 3");
-                }
-
-                @Override
-                public void flush() {
-                    throw new UnsupportedOperationException("not supported until Phase 3");
-                }
-
-                @Override
-                public void compactAll() {
-                    throw new UnsupportedOperationException("not supported until Phase 5");
-                }
-            });
+        Path dir = TempDirs.create("oracle");
+        try (StoreTarget target = new StoreTarget(dir, OPTIONS)) {
+            OracleModel.run(ops, target);
+        } finally {
+            TempDirs.deleteRecursively(dir);
         }
     }
 

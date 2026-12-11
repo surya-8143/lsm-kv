@@ -1,5 +1,10 @@
 package io.github.surya_8143.lsmkv;
 
+import io.github.surya_8143.lsmkv.env.Env;
+import io.github.surya_8143.lsmkv.env.NioEnv;
+import io.github.surya_8143.lsmkv.wal.SyncPolicy;
+import java.util.Objects;
+
 /**
  * Immutable store configuration. Start from {@link #defaults()} or {@link #forTesting()} and adjust
  * with {@link #toBuilder()}.
@@ -22,6 +27,8 @@ package io.github.surya_8143.lsmkv;
  * @param maxKeySize largest accepted key
  * @param maxValueSize largest accepted value
  * @param paranoidChecks whether to treat any suspicious data as corruption rather than skip it
+ * @param syncPolicy when the write-ahead log is fsynced
+ * @param env the file system the store uses
  */
 public record Options(
         long memtableSize,
@@ -38,7 +45,9 @@ public record Options(
         long blockCacheBytes,
         int maxKeySize,
         int maxValueSize,
-        boolean paranoidChecks) {
+        boolean paranoidChecks,
+        SyncPolicy syncPolicy,
+        Env env) {
 
     private static final int KIB = 1024;
     private static final int MIB = 1024 * KIB;
@@ -73,6 +82,8 @@ public record Options(
                 "maxKeySize must be in [1, %d], got %d", KEY_SIZE_LIMIT, maxKeySize);
         check(maxValueSize >= 0 && maxValueSize <= VALUE_SIZE_LIMIT,
                 "maxValueSize must be in [0, %d], got %d", VALUE_SIZE_LIMIT, maxValueSize);
+        Objects.requireNonNull(syncPolicy, "syncPolicy");
+        Objects.requireNonNull(env, "env");
     }
 
     /** Production settings, matching LevelDB's defaults where they overlap. */
@@ -132,6 +143,8 @@ public record Options(
         private int maxKeySize = 16 * KIB;
         private int maxValueSize = 4 * MIB;
         private boolean paranoidChecks = true;
+        private SyncPolicy syncPolicy = SyncPolicy.EVERY_WRITE;
+        private Env env = NioEnv.INSTANCE;
 
         private Builder() {}
 
@@ -151,6 +164,8 @@ public record Options(
             maxKeySize = o.maxKeySize;
             maxValueSize = o.maxValueSize;
             paranoidChecks = o.paranoidChecks;
+            syncPolicy = o.syncPolicy;
+            env = o.env;
         }
 
         /** Sets {@link Options#memtableSize()}. */
@@ -243,6 +258,18 @@ public record Options(
             return this;
         }
 
+        /** Sets {@link Options#syncPolicy()}. */
+        public Builder syncPolicy(SyncPolicy policy) {
+            syncPolicy = policy;
+            return this;
+        }
+
+        /** Sets {@link Options#env()}. */
+        public Builder env(Env fileSystem) {
+            env = fileSystem;
+            return this;
+        }
+
         /**
          * Returns the configured options.
          *
@@ -251,7 +278,8 @@ public record Options(
         public Options build() {
             return new Options(memtableSize, blockSize, blockRestartInterval, targetFileSize,
                     l0CompactionTrigger, l0SlowdownTrigger, l0StopTrigger, level1MaxBytes, levelMultiplier,
-                    maxLevels, bloomBitsPerKey, blockCacheBytes, maxKeySize, maxValueSize, paranoidChecks);
+                    maxLevels, bloomBitsPerKey, blockCacheBytes, maxKeySize, maxValueSize, paranoidChecks,
+                    syncPolicy, env);
         }
     }
 }
