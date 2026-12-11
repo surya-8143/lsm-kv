@@ -20,7 +20,7 @@ class VersionSetTest {
 
     @Test
     void aNewDirectoryHasNothingToRecover() throws IOException {
-        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7);
+        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7, TableHandle::unopened, true);
         assertThat(versions.recover()).isFalse();
         assertThat(versions.current().totalFiles()).isZero();
         assertThat(versions.logNumber()).isZero();
@@ -30,7 +30,7 @@ class VersionSetTest {
 
     @Test
     void logAndApplyPersistsEverythingRecoveryNeeds() throws IOException {
-        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7);
+        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7, TableHandle::unopened, true);
         versions.recover();
         long table = versions.newFileNumber();
         long log = versions.newFileNumber();
@@ -38,7 +38,7 @@ class VersionSetTest {
         versions.logAndApply(new VersionEdit().setCompactPointer(1, utf8("k")));
         assertThat(Files.exists(FileNames.manifest(dir))).isTrue();
 
-        VersionSet reopened = new VersionSet(NioEnv.INSTANCE, dir, 7);
+        VersionSet reopened = new VersionSet(NioEnv.INSTANCE, dir, 7, TableHandle::unopened, true);
         assertThat(reopened.recover()).isTrue();
         assertThat(reopened.current().files(0)).extracting(FileMeta::number).containsExactly(table);
         assertThat(reopened.logNumber()).isEqualTo(log);
@@ -48,7 +48,7 @@ class VersionSetTest {
 
     @Test
     void markFileNumberUsedSkipsPastNumbersFoundOnDisk() throws IOException {
-        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7);
+        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7, TableHandle::unopened, true);
         versions.recover();
         versions.markFileNumberUsed(41);
         assertThat(versions.newFileNumber()).isEqualTo(42);
@@ -58,7 +58,7 @@ class VersionSetTest {
 
     @Test
     void aFailedEditChangesNothing() throws IOException {
-        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7);
+        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7, TableHandle::unopened, true);
         versions.recover();
         versions.logAndApply(new VersionEdit().addFile(0, file(1, "a", "b")));
         assertThatThrownBy(() -> versions.logAndApply(new VersionEdit().deleteFile(0, 99)))
@@ -68,10 +68,10 @@ class VersionSetTest {
 
     @Test
     void aStoreCreatedWithADifferentLevelCountIsRejected() throws IOException {
-        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7);
+        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7, TableHandle::unopened, true);
         versions.recover();
         versions.logAndApply(new VersionEdit().setLogNumber(1));
-        VersionSet other = new VersionSet(NioEnv.INSTANCE, dir, 5);
+        VersionSet other = new VersionSet(NioEnv.INSTANCE, dir, 5, TableHandle::unopened, true);
         assertThatThrownBy(other::recover).isInstanceOf(IOException.class).hasMessageContaining("7 levels");
     }
 }

@@ -17,8 +17,11 @@ import io.github.surya_8143.lsmkv.sstable.Block;
 import io.github.surya_8143.lsmkv.sstable.TableBuilder;
 import io.github.surya_8143.lsmkv.testing.CrashPoints;
 import io.github.surya_8143.lsmkv.util.FramedRecord;
+import io.github.surya_8143.lsmkv.util.Bytes;
 import io.github.surya_8143.lsmkv.version.FileMeta;
+import io.github.surya_8143.lsmkv.version.SuperVersion;
 import io.github.surya_8143.lsmkv.version.TableCache;
+import io.github.surya_8143.lsmkv.version.TableHandle;
 import io.github.surya_8143.lsmkv.version.Version;
 import io.github.surya_8143.lsmkv.version.VersionEdit;
 import io.github.surya_8143.lsmkv.version.VersionSet;
@@ -51,15 +54,18 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * table, records the table and the new log number in the MANIFEST, and deletes logs that are no
  * longer needed. The flush is synchronous for now; Phase 5 moves it to a background thread.
  *
- * <p>Reads look newest to oldest: memtable, immutable memtable, then level-0 tables newest first,
- * skipping tables whose key range excludes the key. The first answer wins, and a tombstone means
- * "not found". Scans merge every source with a {@link MergingIterator}.
+ * <p>Reads pin the current {@link SuperVersion} (memtable, immutable memtable, table version) and look
+ * newest to oldest: memtable, immutable memtable, level-0 tables newest first, then at most one table
+ * per deeper level, skipping tables whose key range excludes the key. The first answer wins, and a
+ * tombstone means "not found". Scans merge every source with a {@link MergingIterator}. Because the
+ * pinned super version holds references on its tables, a table replaced in the meantime stays open
+ * until the read finishes.
  *
  * <p>Concurrency: writes go through a {@link WriteQueue} (group commit), so the log, the memtable
- * and flushes have one writer at a time. A read-write lock guards the memtables (readers share it,
- * the commit leader takes it to apply a group or swap memtables); tables are immutable and read
- * without it. Any failure to write the log, a table or the MANIFEST is sticky: later writes fail fast
- * while reads keep working, and recovery picks up from the last durable state.
+ * and flushes have one writer at a time. A read-write lock guards the active memtable (readers share
+ * it, the commit leader takes it to apply a group or swap memtables); immutable memtables and tables
+ * are read without it. Any failure to write the log, a table or the MANIFEST is sticky: later writes
+ * fail fast while reads keep working, and recovery picks up from the last durable state.
  */
 public final class LsmStore implements KvStore {
 
@@ -75,6 +81,8 @@ public final class LsmStore implements KvStore {
     private final ReentrantReadWriteLock memLock = new ReentrantReadWriteLock();
     private MemTable mem = new MemTable();
     private MemTable imm;
+    private final Object svLock = new Object();
+    private SuperVersion superVersion;
     private final ReentrantLock walLock = new ReentrantLock();
     private LogWriter log;
     private final WriteQueue writeQueue;
@@ -92,6 +100,7 @@ public final class LsmStore implements KvStore {
         this.versions = versions;
         this.tableCache = tableCache;
         this.log = log;
+        this.superVersion = new SuperVersion(mem, null, versions.acquireCurrent());
         this.writeQueue = new WriteQueue(new Committer());
         this.periodicSyncer = options.syncPolicy() instanceof SyncPolicy.Periodic(Duration interval)
                 ? startPeriodicSync(interval) : null;
@@ -127,15 +136,12 @@ public final class LsmStore implements KvStore {
                         ShardedLruCache.shardsFor(options.blockCacheBytes(), 64 * 1024),
                         block -> block.size() + 96L, stats::recordCacheEviction);
         TableCache tables = new TableCache(env, dir, stats, blockCache);
+        VersionSet versions = new VersionSet(env, dir, options.maxLevels(), tables, options.paranoidChecks());
         LogWriter log = null;
         try {
-            VersionSet versions = new VersionSet(env, dir, options.maxLevels());
             versions.recover();
             List<ParsedName> files = storeFiles(env, dir);
             files.forEach(f -> versions.markFileNumberUsed(f.number()));
-            for (VersionEdit.LeveledFile f : versions.current().allFiles()) {
-                tables.get(f.file().number());
-            }
 
             List<Long> logs = files.stream()
                     .filter(f -> f.type() == FileType.LOG && f.number() >= versions.logNumber())
@@ -151,14 +157,14 @@ public final class LsmStore implements KvStore {
             log = new LogWriter(env.newWritableFile(FileNames.logFile(dir, newLogNumber)));
             // On Linux, fsyncing the log later doesn't persist its directory entry; this does.
             env.syncDir(dir);
+            deleteObsoleteFiles(env, dir, versions, true);
             LsmStore store = new LsmStore(dir, options, stats, lock, versions, tables, log);
-            store.deleteObsoleteFiles();
             LOG.log(Level.DEBUG, "opened {0}: replayed {1} logs, {2} tables, writing log {3}",
                     dir, logs.size(), versions.current().totalFiles(), newLogNumber);
             return store;
         } catch (IOException | RuntimeException e) {
             closeQuietly(log, e);
-            closeQuietly(tables, e);
+            closeQuietly(versions::close, e);
             closeQuietly(lock, e);
             throw e;
         }
@@ -324,43 +330,73 @@ public final class LsmStore implements KvStore {
         validateKey(key);
         ensureOpen();
         stats.recordGet();
-        MemTable immutable;
-        Version version;
-        memLock.readLock().lock();
+        SuperVersion sv = acquireSuperVersion();
         try {
-            Value value = mem.get(key);
+            Value value;
+            memLock.readLock().lock();
+            try {
+                value = sv.mem().get(key);
+            } finally {
+                memLock.readLock().unlock();
+            }
             if (value != null) {
                 stats.recordGetFromMemtable();
                 return valueOf(value);
             }
-            // Read imm before the version: a flush installs the new version before clearing imm, so
-            // whoever sees imm cleared also sees the table that replaced it.
-            immutable = imm;
-            version = versions.current();
-        } finally {
-            memLock.readLock().unlock();
-        }
-        if (immutable != null) {
-            Value value = immutable.get(key);
-            if (value != null) {
-                stats.recordGetFromImmutable();
-                return valueOf(value);
-            }
-        }
-        for (int level = 0; level < version.numLevels(); level++) {
-            for (FileMeta file : version.files(level)) {
-                if (!file.mayContain(key)) {
-                    continue;
-                }
-                Value value = tableCache.get(file.number()).get(key);
+            if (sv.imm() != null) {
+                value = sv.imm().get(key);
                 if (value != null) {
-                    stats.recordGetFromLevel(level);
+                    stats.recordGetFromImmutable();
                     return valueOf(value);
                 }
             }
+            Version version = sv.version();
+            for (TableHandle table : version.handles(0)) {
+                if (table.meta().mayContain(key)) {
+                    value = table.reader().get(key);
+                    if (value != null) {
+                        stats.recordGetFromLevel(0);
+                        return valueOf(value);
+                    }
+                }
+            }
+            for (int level = 1; level < version.numLevels(); level++) {
+                TableHandle table = findTable(version.handles(level), key);
+                if (table != null) {
+                    value = table.reader().get(key);
+                    if (value != null) {
+                        stats.recordGetFromLevel(level);
+                        return valueOf(value);
+                    }
+                }
+            }
+            stats.recordGetMiss();
+            return null;
+        } finally {
+            sv.unref();
         }
-        stats.recordGetMiss();
-        return null;
+    }
+
+    /**
+     * Returns the one table of a sorted, non-overlapping level whose range covers {@code key}, or
+     * {@code null}: a binary search for the first table whose largest key is {@code >= key}.
+     */
+    private static TableHandle findTable(List<TableHandle> level, byte[] key) {
+        int lo = 0;
+        int hi = level.size();
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (Bytes.compare(level.get(mid).meta().largest(), key) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == level.size()) {
+            return null;
+        }
+        TableHandle candidate = level.get(lo);
+        return Bytes.compare(candidate.meta().smallest(), key) <= 0 ? candidate : null;
     }
 
     private static byte[] valueOf(Value value) {
@@ -371,17 +407,18 @@ public final class LsmStore implements KvStore {
     public KvIterator scan(byte[] startInclusive, byte[] endExclusive) throws IOException {
         ensureOpen();
         List<KvEntry> entries = new ArrayList<>();
+        SuperVersion sv = acquireSuperVersion();
         memLock.readLock().lock();
         try {
             List<InternalIterator> sources = new ArrayList<>();
-            sources.add(mem.iterator());
-            if (imm != null) {
-                sources.add(imm.iterator());
+            sources.add(sv.mem().iterator());
+            if (sv.imm() != null) {
+                sources.add(sv.imm().iterator());
             }
-            Version version = versions.current();
+            Version version = sv.version();
             for (int level = 0; level < version.numLevels(); level++) {
-                for (FileMeta file : version.files(level)) {
-                    sources.add(tableCache.get(file.number()).iterator());
+                for (TableHandle table : version.handles(level)) {
+                    sources.add(table.reader().iterator());
                 }
             }
             try (RangeIterator range = new RangeIterator(new MergingIterator(sources), startInclusive, endExclusive)) {
@@ -389,9 +426,33 @@ public final class LsmStore implements KvStore {
             }
         } finally {
             memLock.readLock().unlock();
+            sv.unref();
         }
         stats.recordScan();
         return new SnapshotIterator(entries);
+    }
+
+    /** Pins the current super version; the caller must {@link SuperVersion#unref()} it. */
+    private SuperVersion acquireSuperVersion() {
+        synchronized (svLock) {
+            superVersion.ref();
+            return superVersion;
+        }
+    }
+
+    /**
+     * Makes the current memtables and table version the super version readers see, and releases the
+     * store's reference to the old one. Called by the thread that changed {@code mem}, {@code imm} or
+     * the version, with the write queue held.
+     */
+    private void installSuperVersion() {
+        SuperVersion next = new SuperVersion(mem, imm, versions.acquireCurrent());
+        SuperVersion previous;
+        synchronized (svLock) {
+            previous = superVersion;
+            superVersion = next;
+        }
+        previous.unref();
     }
 
     @Override
@@ -420,6 +481,11 @@ public final class LsmStore implements KvStore {
     /** Returns the current table layout. For tests and tools. */
     public Version versionForTesting() {
         return versions.current();
+    }
+
+    /** Returns how many table handles are open; zero after close. For tests. */
+    public int openTablesForTesting() {
+        return tableCache.openHandles();
     }
 
     /**
@@ -462,15 +528,19 @@ public final class LsmStore implements KvStore {
         } catch (IOException e) {
             failure = e;
         }
-        for (AutoCloseable resource : List.<AutoCloseable>of(tableCache, dirLock)) {
-            try {
-                resource.close();
-            } catch (Exception e) {
-                if (failure == null) {
-                    failure = e instanceof IOException io ? io : new IOException(e);
-                } else {
-                    failure.addSuppressed(e);
-                }
+        // Release the store's references; each table closes once no reader holds it any more.
+        // Nothing is obsolete at this point, so no file is deleted.
+        synchronized (svLock) {
+            superVersion.unref();
+        }
+        versions.close();
+        try {
+            dirLock.close();
+        } catch (IOException e) {
+            if (failure == null) {
+                failure = e;
+            } else {
+                failure.addSuppressed(e);
             }
         }
         LOG.log(Level.DEBUG, "closed {0}", dir);
@@ -559,6 +629,7 @@ public final class LsmStore implements KvStore {
         } finally {
             memLock.writeLock().unlock();
         }
+        installSuperVersion();
     }
 
     /**
@@ -571,21 +642,21 @@ public final class LsmStore implements KvStore {
         CrashPoints.hit("flush.after-table-write");
         versions.logAndApply(new VersionEdit().addFile(0, meta).setLogNumber(logNumberAfter));
         CrashPoints.hit("flush.after-manifest");
-        memLock.writeLock().lock();
-        try {
-            imm = null;
-        } finally {
-            memLock.writeLock().unlock();
-        }
+        imm = null;
+        installSuperVersion();
         stats.recordFlush(meta.size());
-        deleteObsoleteFiles();
+        deleteObsoleteFiles(env, dir, versions, false);
     }
 
     /**
-     * Deletes logs older than the MANIFEST's log number (their contents are in tables) and tables the
-     * MANIFEST doesn't list (left by a crash between writing a table and recording it).
+     * Deletes logs older than the MANIFEST's log number (their contents are in tables). With
+     * {@code orphanTables}, which only recovery may use, also deletes tables the MANIFEST doesn't list:
+     * left by a crash between writing a table and recording it. At runtime such a table may be a flush
+     * or compaction output about to be recorded, and replaced tables are deleted by their handles once
+     * no reader holds them.
      */
-    private void deleteObsoleteFiles() throws IOException {
+    private static void deleteObsoleteFiles(Env env, Path dir, VersionSet versions, boolean orphanTables)
+            throws IOException {
         Set<Long> live = new HashSet<>();
         versions.current().allFiles().forEach(f -> live.add(f.file().number()));
         long oldestNeededLog = versions.logNumber();
@@ -597,8 +668,7 @@ public final class LsmStore implements KvStore {
             ParsedName n = name.get();
             if (n.type() == FileType.LOG && n.number() < oldestNeededLog) {
                 env.delete(path);
-            } else if (n.type() == FileType.TABLE && !live.contains(n.number())) {
-                tableCache.evict(n.number());
+            } else if (orphanTables && n.type() == FileType.TABLE && !live.contains(n.number())) {
                 env.delete(path);
             }
         }

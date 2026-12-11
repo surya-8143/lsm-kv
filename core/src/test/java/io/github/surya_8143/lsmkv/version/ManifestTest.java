@@ -83,7 +83,7 @@ class ManifestTest {
         assertThat(child.exitValue()).as("child output:%n%s", output).isEqualTo(CrashPoints.EXIT_CODE);
 
         assertThat(Files.exists(FileNames.manifestTmp(dir))).as("the new state reached only the temp file").isTrue();
-        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7);
+        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7, TableHandle::unopened, true);
         assertThat(versions.recover()).isTrue();
         assertThat(versions.current().files(0)).extracting(FileMeta::number).containsExactly(10L);
         assertThat(versions.logNumber()).isEqualTo(1);

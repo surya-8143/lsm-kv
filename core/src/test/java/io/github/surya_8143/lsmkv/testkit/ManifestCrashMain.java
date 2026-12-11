@@ -4,6 +4,7 @@ import static io.github.surya_8143.lsmkv.util.Bytes.utf8;
 
 import io.github.surya_8143.lsmkv.env.NioEnv;
 import io.github.surya_8143.lsmkv.version.FileMeta;
+import io.github.surya_8143.lsmkv.version.TableHandle;
 import io.github.surya_8143.lsmkv.version.VersionEdit;
 import io.github.surya_8143.lsmkv.version.VersionSet;
 import java.io.IOException;
@@ -20,7 +21,7 @@ public final class ManifestCrashMain {
 
     /** Entry point: {@code ManifestCrashMain <dir>}. */
     public static void main(String[] args) throws IOException {
-        VersionSet versions = new VersionSet(NioEnv.INSTANCE, Path.of(args[0]), 7);
+        VersionSet versions = new VersionSet(NioEnv.INSTANCE, Path.of(args[0]), 7, TableHandle::unopened, true);
         versions.recover();
         versions.logAndApply(new VersionEdit().addFile(0, file(10)).setLogNumber(1));
         versions.logAndApply(new VersionEdit().addFile(0, file(11)).setLogNumber(2));

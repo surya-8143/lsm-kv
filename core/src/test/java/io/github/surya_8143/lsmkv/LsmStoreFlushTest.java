@@ -39,6 +39,27 @@ class LsmStoreFlushTest {
     }
 
     @Test
+    void everyTableIsOpenedOnceAndClosedAtShutdown() throws IOException {
+        LsmStore store = LsmStore.open(dir, options);
+        for (int i = 0; i < 200; i++) {
+            store.put(key(i), new byte[100]);
+        }
+        int tables = store.versionForTesting().totalFiles();
+        assertThat(store.openTablesForTesting()).as("one handle per live table").isEqualTo(tables);
+        store.close();
+        assertThat(store.openTablesForTesting()).isZero();
+
+        LsmStore reopened = LsmStore.open(dir, options);
+        assertThat(reopened.openTablesForTesting()).isEqualTo(reopened.versionForTesting().totalFiles());
+        reopened.close();
+        assertThat(reopened.openTablesForTesting()).isZero();
+        try (Stream<Path> files = Files.list(dir)) {
+            assertThat(files.filter(p -> p.toString().endsWith(".sst")).count())
+                    .as("closing deletes no live table").isEqualTo(reopened.versionForTesting().totalFiles());
+        }
+    }
+
+    @Test
     void theNewestLayerAnswersAndTombstonesInTablesShadowOlderValues() throws IOException {
         try (LsmStore store = LsmStore.open(dir, options)) {
             store.put(utf8("k"), utf8("v1"));

@@ -12,36 +12,47 @@ import java.util.concurrent.atomic.AtomicLong;
  * Owns the store's persistent metadata: the current {@link Version}, the log number, the file-number
  * counter and the compaction pointers, and keeps the MANIFEST in sync with them.
  *
- * <p>{@link #logAndApply} is the only way the table layout changes: it builds the next version,
- * writes the whole new state to the MANIFEST (atomically), and only then installs it. If writing
- * fails, nothing changes in memory either. Edits are serialized; {@link #current()} can be read from
- * any thread.
+ * <p>{@link #logAndApply} is the only way the table layout changes: it builds the next version
+ * (opening any added tables), writes the whole new state to the MANIFEST (atomically), and only then
+ * installs it and marks the tables it removed as obsolete. If anything fails, the in-memory state is
+ * unchanged. Edits are serialized. The set holds one reference on the current version; use
+ * {@link #acquireCurrent()} to hold one of your own.
  */
 public final class VersionSet {
 
     private final Env env;
     private final Path dir;
     private final int numLevels;
+    private final Version.Opener opener;
+    private final boolean paranoid;
     private final AtomicLong nextFileNumber = new AtomicLong(1);
-    private volatile Version current;
+    private Version current;
     private volatile long logNumber;
     private byte[][] compactPointers;
 
-    /** Creates an empty version set for the store in {@code dir}; call {@link #recover()} next. */
-    public VersionSet(Env env, Path dir, int numLevels) {
+    /**
+     * Creates an empty version set for the store in {@code dir}; call {@link #recover()} next.
+     *
+     * @param opener opens the tables that edits add
+     * @param paranoid whether to check every new version's invariants before installing it
+     */
+    public VersionSet(Env env, Path dir, int numLevels, Version.Opener opener, boolean paranoid) {
         this.env = env;
         this.dir = dir;
         this.numLevels = numLevels;
+        this.opener = opener;
+        this.paranoid = paranoid;
         this.current = Version.empty(numLevels);
         this.compactPointers = new byte[numLevels][];
     }
 
     /**
      * Loads the MANIFEST if there is one, after deleting any {@code MANIFEST.tmp} a crash left
-     * behind (it was never renamed into place, so it never took effect).
+     * behind (it was never renamed into place, so it never took effect), and opens every listed table.
      *
      * @return whether a MANIFEST existed
-     * @throws IOException if the MANIFEST is corrupt or was written with a different level count
+     * @throws IOException if the MANIFEST or a table is corrupt or missing, or the store was created
+     *     with a different level count
      */
     public synchronized boolean recover() throws IOException {
         env.delete(FileNames.manifestTmp(dir));
@@ -56,7 +67,17 @@ public final class VersionSet {
         }
         VersionEdit edit = new VersionEdit();
         state.files().forEach(f -> edit.addFile(f.level(), f.file()));
-        current = Version.empty(numLevels).apply(edit);
+        Version recovered = current.apply(edit, opener);
+        if (paranoid) {
+            try {
+                recovered.checkInvariants();
+            } catch (IllegalStateException e) {
+                recovered.unref();
+                throw new IOException("MANIFEST describes an invalid layout: " + e.getMessage(), e);
+            }
+        }
+        current.unref();
+        current = recovered;
         logNumber = state.logNumber();
         compactPointers = state.compactPointers();
         markFileNumberUsed(state.nextFileNumber() - 1);
@@ -64,26 +85,51 @@ public final class VersionSet {
     }
 
     /**
-     * Applies {@code edit}: builds the next version, persists it in the MANIFEST, then installs it.
+     * Applies {@code edit}: builds the next version, persists it in the MANIFEST, then installs it and
+     * marks removed tables obsolete (their files go when the last version holding them is released).
      *
-     * @throws IllegalStateException if the edit doesn't fit the current version
-     * @throws IOException if the MANIFEST can't be written; the in-memory state is then unchanged
+     * @throws IllegalStateException if the edit doesn't fit the current version, or (with paranoid
+     *     checks) the result breaks an invariant
+     * @throws IOException if a table can't be opened or the MANIFEST can't be written; the in-memory
+     *     state is then unchanged
      */
     public synchronized void logAndApply(VersionEdit edit) throws IOException {
-        Version next = current.apply(edit);
+        Version next = current.apply(edit, opener);
         long nextLog = edit.logNumber() != null ? edit.logNumber() : logNumber;
         byte[][] pointers = compactPointers.clone();
         for (Map.Entry<Integer, byte[]> e : edit.compactPointers().entrySet()) {
             pointers[e.getKey()] = e.getValue();
         }
-        Manifest.write(env, dir, new ManifestState(nextFileNumber.get(), nextLog, numLevels, pointers, next.allFiles()));
+        try {
+            if (paranoid) {
+                next.checkInvariants();
+            }
+            Manifest.write(env, dir, new ManifestState(nextFileNumber.get(), nextLog, numLevels, pointers, next.allFiles()));
+        } catch (IOException | RuntimeException e) {
+            next.unref();
+            throw e;
+        }
+        for (VersionEdit.DeletedFile d : edit.deleted()) {
+            current.handle(d.level(), d.number()).markObsolete();
+        }
+        Version previous = current;
         current = next;
         logNumber = nextLog;
         compactPointers = pointers;
+        previous.unref();
     }
 
-    /** Returns the current version. */
-    public Version current() {
+    /** Returns the current version with a reference the caller must release. */
+    public synchronized Version acquireCurrent() {
+        current.ref();
+        return current;
+    }
+
+    /**
+     * Returns the current version without taking a reference. Only safe while no edit can run
+     * concurrently, i.e. on the thread that makes the edits, or when the store is quiescent.
+     */
+    public synchronized Version current() {
         return current;
     }
 
@@ -110,5 +156,10 @@ public final class VersionSet {
     /** Returns the number of levels. */
     public int numLevels() {
         return numLevels;
+    }
+
+    /** Releases the set's reference on the current version; call once, at shutdown. */
+    public synchronized void close() {
+        current.unref();
     }
 }
