@@ -67,6 +67,41 @@ class WriteQueueTest {
     }
 
     @Test
+    void writersArrivingWhileTheLeaderStallsJoinItsGroup() throws Exception {
+        CountDownLatch stalled = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        RecordingCommitter committer = new RecordingCommitter() {
+            @Override
+            public void makeRoomForWrite() throws IOException {
+                super.makeRoomForWrite();
+                if (makeRoomCalls.get() == 1) {
+                    stalled.countDown();
+                    try {
+                        release.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        throw new IOException(e);
+                    }
+                }
+            }
+        };
+        WriteQueue queue = new WriteQueue(committer);
+
+        Future<?> leader = writeAsync(queue, batch("a"), false);
+        assertThat(stalled.await(10, TimeUnit.SECONDS)).isTrue();
+        Future<?> b = writeAsync(queue, batch("b"), false);
+        waitFor(() -> queue.queuedForTesting() == 2);
+        Future<?> c = writeAsync(queue, batch("c"), false);
+        waitFor(() -> queue.queuedForTesting() == 3);
+
+        release.countDown();
+        leader.get(10, TimeUnit.SECONDS);
+        b.get(10, TimeUnit.SECONDS);
+        c.get(10, TimeUnit.SECONDS);
+        assertThat(committer.commits).containsExactly("[a, b, c] sync=false");
+        assertThat(committer.makeRoomCalls.get()).as("only the leader makes room").isEqualTo(1);
+    }
+
+    @Test
     void aGroupStopsAtOneMebibyte() throws Exception {
         assertThat(groupsFor(300 * 1024)).as("3 x 300 KiB fit under 1 MiB").containsExactly("[a]", "[b, c, d]");
         assertThat(groupsFor(600 * 1024)).as("2 x 600 KiB don't").containsExactly("[a]", "[b]", "[c]", "[d]");
@@ -261,7 +296,7 @@ class WriteQueueTest {
     }
 
     /** Records each group's keys and sync flag; can block the first commit and fail a chosen one. */
-    private static final class RecordingCommitter implements WriteQueue.Committer {
+    private static class RecordingCommitter implements WriteQueue.Committer {
         final List<String> commits = Collections.synchronizedList(new ArrayList<>());
         final List<List<String>> groups = Collections.synchronizedList(new ArrayList<>());
         final AtomicInteger commitsStarted = new AtomicInteger();

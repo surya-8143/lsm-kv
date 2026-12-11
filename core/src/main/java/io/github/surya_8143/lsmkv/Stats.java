@@ -43,6 +43,7 @@ public final class Stats {
     private final LongAdder memtableStalls = new LongAdder();
     private final LongAdder level0Stalls = new LongAdder();
     private final LongAdder stallNanos = new LongAdder();
+    private volatile String backgroundError;
 
     /** Creates zeroed counters. */
     public Stats() {
@@ -179,6 +180,19 @@ public final class Stats {
     /** Total time writes spent delayed or waiting, in nanoseconds. */
     public long stallNanos() {
         return stallNanos.sum();
+    }
+
+    /**
+     * The first failure that disabled writes (writing the log, a table or the MANIFEST, in the
+     * foreground or the background), or {@code null} if there was none.
+     */
+    public String backgroundError() {
+        return backgroundError;
+    }
+
+    /** Records the failure that disabled writes. */
+    public void recordBackgroundError(Throwable failure) {
+        backgroundError = String.valueOf(failure);
     }
 
     /** Records an iterator the cleaner found unclosed. */

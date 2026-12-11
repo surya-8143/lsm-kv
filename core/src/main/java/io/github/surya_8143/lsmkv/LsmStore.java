@@ -42,17 +42,20 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * The LSM-tree key-value store.
  *
- * <p><strong>Phase 3: a persistent store.</strong> Writes go to the write-ahead log and then the
- * memtable. When the memtable outgrows {@code memtableSize}, the commit leader <em>rotates</em>: it
- * starts a new log, freezes the memtable as the immutable memtable, writes it out as a level-0
- * table, records the table and the new log number in the MANIFEST, and deletes logs that are no
- * longer needed. The flush is synchronous for now; Phase 5 moves it to a background thread.
+ * <p><strong>Writes</strong> go to the write-ahead log and then the memtable. When the memtable
+ * outgrows {@code memtableSize}, the commit leader <em>rotates</em>: it starts a new log, freezes the
+ * memtable as the immutable memtable and wakes the background thread ({@code lsmkv-bg}), which
+ * writes it out as a level-0 table, records the table and the new log number in the MANIFEST, and
+ * deletes logs that are no longer needed. Writers carry on into the new memtable meanwhile; only if
+ * it fills up before the flush finishes does the leader wait (a <em>write stall</em>).
  *
  * <p>Reads pin the current {@link SuperVersion} (memtable, immutable memtable, table version) and look
  * newest to oldest: memtable, immutable memtable, level-0 tables newest first, then at most one table
@@ -61,11 +64,17 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * pinned super version holds references on its tables, a table replaced in the meantime stays open
  * until the read finishes.
  *
- * <p>Concurrency: writes go through a {@link WriteQueue} (group commit), so the log, the memtable
- * and flushes have one writer at a time. A read-write lock guards the active memtable (readers share
- * it, the commit leader takes it to apply a group or swap memtables); immutable memtables and tables
- * are read without it. Any failure to write the log, a table or the MANIFEST is sticky: later writes
- * fail fast while reads keep working, and recovery picks up from the last durable state.
+ * <p><strong>Concurrency.</strong> Writes go through a {@link WriteQueue} (group commit), so the log
+ * and the memtable have one writer at a time. A read-write lock guards the active memtable (readers
+ * share it, the commit leader takes it to apply a group or swap memtables); immutable memtables and
+ * tables are read without it. The store {@code mutex} guards the hand-over between the leader and
+ * the background thread (the immutable memtable, shutdown); neither readers nor the log path take
+ * it. Lock order: write queue, then the log lock (only to record a failure), then {@code mutex},
+ * then the memtable lock or {@code svLock}.
+ *
+ * <p><strong>Errors.</strong> The first failure to write the log, a table or the MANIFEST, in the
+ * foreground or the background, is kept as {@code bgError}: later writes fail fast, reads keep
+ * working, {@code close()} still succeeds, and recovery picks up from the last durable state.
  */
 public final class LsmStore implements KvStore {
 
@@ -80,7 +89,6 @@ public final class LsmStore implements KvStore {
     private final TableCache tableCache;
     private final ReentrantReadWriteLock memLock = new ReentrantReadWriteLock();
     private MemTable mem = new MemTable();
-    private MemTable imm;
     private final Object svLock = new Object();
     private SuperVersion superVersion;
     private final ReentrantLock walLock = new ReentrantLock();
@@ -88,7 +96,23 @@ public final class LsmStore implements KvStore {
     private final WriteQueue writeQueue;
     private final Thread periodicSyncer;
     private final AtomicBoolean closed = new AtomicBoolean();
-    private volatile IOException writeFailure;
+    private final AtomicReference<IOException> bgError = new AtomicReference<>();
+
+    // Hand-over between the commit leader and the background thread.
+    private final ReentrantLock mutex = new ReentrantLock();
+    /** Signalled when there is background work, and at shutdown. */
+    private final Condition bgWork = mutex.newCondition();
+    /** Signalled after every background step and when a failure is recorded. */
+    private final Condition bgDone = mutex.newCondition();
+    /** The memtable being flushed, or {@code null}; guarded by {@code mutex}. */
+    private MemTable imm;
+    /** The first log whose writes are not in {@code imm}: the flush's new log number. */
+    private long immLogNumber;
+    /** Whether the background thread is in the middle of a step; guarded by {@code mutex}. */
+    private boolean bgBusy;
+    /** Tells the background thread to exit; guarded by {@code mutex}. */
+    private boolean shuttingDown;
+    private final Thread bgThread;
 
     private LsmStore(Path dir, Options options, Stats stats, DirLock dirLock, VersionSet versions,
                      TableCache tableCache, LogWriter log) {
@@ -104,6 +128,7 @@ public final class LsmStore implements KvStore {
         this.writeQueue = new WriteQueue(new Committer());
         this.periodicSyncer = options.syncPolicy() instanceof SyncPolicy.Periodic(Duration interval)
                 ? startPeriodicSync(interval) : null;
+        this.bgThread = Thread.ofPlatform().daemon().name("lsmkv-bg").start(this::backgroundLoop);
     }
 
     /**
@@ -455,10 +480,11 @@ public final class LsmStore implements KvStore {
 
     /**
      * Makes the current memtables and table version the super version readers see, and releases the
-     * store's reference to the old one. Called by the thread that changed {@code mem}, {@code imm} or
-     * the version, with the write queue held.
+     * store's reference to the old one. Called with {@code mutex} held by the thread that changed
+     * {@code mem}, {@code imm} or the version, so two installs can't interleave and lose a change.
      */
     private void installSuperVersion() {
+        assert mutex.isHeldByCurrentThread();
         SuperVersion next = new SuperVersion(mem, imm, versions.acquireCurrent());
         SuperVersion previous;
         synchronized (svLock) {
@@ -480,15 +506,36 @@ public final class LsmStore implements KvStore {
         return stats;
     }
 
-    /** Flushes the memtable to a level-0 table now, if it holds anything. For tests. */
+    /**
+     * Flushes the memtable to a level-0 table now, if it holds anything, and waits until the flush
+     * is installed. Writes wait meanwhile. For tests.
+     */
     public void flushForTesting() throws IOException {
         ensureOpen();
         writeQueue.exclusive(() -> {
-            throwIfFailed();
-            if (!mem.isEmpty()) {
-                rotateAndFlush();
+            mutex.lock();
+            try {
+                awaitNoImmutable();
+                if (!mem.isEmpty()) {
+                    rotate();
+                    awaitNoImmutable();
+                }
+            } finally {
+                mutex.unlock();
             }
         });
+    }
+
+    /** Waits until the background thread has nothing left to do (or has failed). For tests. */
+    public void awaitBackgroundIdleForTesting() {
+        mutex.lock();
+        try {
+            while ((imm != null || bgBusy) && bgError.get() == null) {
+                bgDone.awaitUninterruptibly();
+            }
+        } finally {
+            mutex.unlock();
+        }
     }
 
     /** Returns the current table layout. For tests and tools. */
@@ -510,9 +557,10 @@ public final class LsmStore implements KvStore {
     }
 
     /**
-     * Waits for queued writes, syncs and closes the log, flushes the memtable so the next open has
-     * nothing to replay, and releases the directory lock. After a write failure the sync and flush
-     * are skipped: recovery will replay whatever reached the log.
+     * Waits for queued writes, syncs and closes the log, lets the background thread finish the flush
+     * in progress and stops it, flushes the memtable so the next open has nothing to replay, and
+     * releases the directory lock. After a failure the sync and the flush are skipped: recovery will
+     * replay whatever reached the log. Close scan iterators first; an open one keeps its tables open.
      */
     @Override
     public void close() throws IOException {
@@ -521,18 +569,14 @@ public final class LsmStore implements KvStore {
         }
         if (periodicSyncer != null) {
             periodicSyncer.interrupt();
-            try {
-                periodicSyncer.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            joinUninterruptibly(periodicSyncer);
         }
         IOException failure = null;
         try {
             writeQueue.close(() -> {
                 walLock.lock();
                 try {
-                    if (writeFailure == null) {
+                    if (bgError.get() == null) {
                         log.sync();
                         stats.recordWalSync();
                     }
@@ -540,15 +584,24 @@ public final class LsmStore implements KvStore {
                 } finally {
                     walLock.unlock();
                 }
-                if (writeFailure == null && !mem.isEmpty()) {
-                    swapMemtables();
+                stopBackgroundWork(true);
+                if (bgError.get() == null && !mem.isEmpty()) {
+                    long logNumberAfter = versions.newFileNumber();
+                    MemTable table;
+                    mutex.lock();
+                    try {
+                        table = freezeMemtable(logNumberAfter);
+                    } finally {
+                        mutex.unlock();
+                    }
                     // No new log: every log below this fresh number is now obsolete.
-                    flushImmutable(versions.newFileNumber());
+                    flushImmutable(table, logNumberAfter);
                 }
             });
         } catch (IOException e) {
             failure = e;
         }
+        stopBackgroundWork(false);
         // Release the store's references; each table closes once no reader holds it any more.
         // Nothing is obsolete at this point, so no file is deleted.
         synchronized (svLock) {
@@ -573,11 +626,31 @@ public final class LsmStore implements KvStore {
     /** The group-commit leader's work: make room, then log first and memtable second. */
     private final class Committer implements WriteQueue.Committer {
 
+        /**
+         * Makes sure the memtable has room, the LevelDB way: if it's full and the previous one has
+         * been flushed, rotate; if the previous one is still being flushed, wait for the background
+         * thread. Called by the leader, which stays at the head of the write queue meanwhile.
+         */
         @Override
         public void makeRoomForWrite() throws IOException {
-            throwIfFailed();
-            if (mem.approximateBytes() >= options.memtableSize()) {
-                rotateAndFlush();
+            mutex.lock();
+            try {
+                while (true) {
+                    throwIfFailed();
+                    if (mem.approximateBytes() < options.memtableSize()) {
+                        return;
+                    }
+                    if (imm != null) {
+                        long start = System.nanoTime();
+                        bgDone.awaitUninterruptibly();
+                        stats.recordMemtableStall(System.nanoTime() - start);
+                    } else {
+                        rotate();
+                        return;
+                    }
+                }
+            } finally {
+                mutex.unlock();
             }
         }
 
@@ -596,7 +669,7 @@ public final class LsmStore implements KvStore {
                     CrashPoints.hit("wal.after-sync");
                 }
             } catch (IOException e) {
-                writeFailure = e;
+                recordFailure(e);
                 throw e;
             } finally {
                 walLock.unlock();
@@ -612,12 +685,17 @@ public final class LsmStore implements KvStore {
     }
 
     /**
-     * Starts a new log, freezes the memtable and flushes it. Runs with the write queue held (as the
-     * commit leader or an exclusive action), so no commit overlaps it.
+     * Starts a new log, freezes the memtable as the immutable memtable and wakes the background
+     * thread to flush it. Called with {@code mutex} held and no immutable memtable, by the commit
+     * leader or an exclusive action, so no commit overlaps it. Releases {@code mutex} during the I/O;
+     * nothing else can create an immutable memtable meanwhile.
      */
-    private void rotateAndFlush() throws IOException {
+    private void rotate() throws IOException {
+        assert mutex.isHeldByCurrentThread() && imm == null;
+        long newLogNumber;
+        mutex.unlock();
         try {
-            long newLogNumber = versions.newFileNumber();
+            newLogNumber = versions.newFileNumber();
             LogWriter newLog = new LogWriter(env.newWritableFile(FileNames.logFile(dir, newLogNumber)));
             try {
                 env.syncDir(dir);
@@ -634,15 +712,21 @@ public final class LsmStore implements KvStore {
                 closeQuietly(newLog, e);
                 throw e;
             }
-            swapMemtables();
-            flushImmutable(newLogNumber);
         } catch (IOException e) {
-            writeFailure = e;
+            recordFailure(e);
             throw e;
+        } finally {
+            mutex.lock();
         }
+        freezeMemtable(newLogNumber);
+        bgWork.signal();
     }
 
-    private void swapMemtables() {
+    /**
+     * Makes the active memtable the immutable one, recording {@code logNumberAfter} for its flush,
+     * and installs a super version with a fresh memtable. Called with {@code mutex} held.
+     */
+    private MemTable freezeMemtable(long logNumberAfter) {
         memLock.writeLock().lock();
         try {
             imm = mem;
@@ -650,21 +734,96 @@ public final class LsmStore implements KvStore {
         } finally {
             memLock.writeLock().unlock();
         }
+        immLogNumber = logNumberAfter;
         installSuperVersion();
+        return imm;
+    }
+
+    /** Waits, with {@code mutex} held, until no flush is pending; throws if background work failed. */
+    private void awaitNoImmutable() throws IOException {
+        while (imm != null) {
+            throwIfFailed();
+            bgDone.awaitUninterruptibly();
+        }
+        throwIfFailed();
     }
 
     /**
-     * Writes the immutable memtable as a level-0 table and installs it with {@code logNumberAfter},
-     * the first log whose contents are not in any table. The order is what makes a crash at any point
-     * safe: table written and synced, then the MANIFEST that refers to it, then the old logs deleted.
+     * The background thread: waits for work, flushes the immutable memtable (compaction arrives in
+     * step 5.3), then signals {@code bgDone}. After a failure it does nothing more until shutdown.
      */
-    private void flushImmutable(long logNumberAfter) throws IOException {
-        FileMeta meta = writeLevel0Table(env, dir, options, versions.newFileNumber(), imm);
+    private void backgroundLoop() {
+        mutex.lock();
+        try {
+            while (true) {
+                while (!shuttingDown && (imm == null || bgError.get() != null)) {
+                    bgWork.awaitUninterruptibly();
+                }
+                if (shuttingDown) {
+                    return;
+                }
+                MemTable table = imm;
+                long logNumberAfter = immLogNumber;
+                bgBusy = true;
+                mutex.unlock();
+                try {
+                    flushImmutable(table, logNumberAfter);
+                } catch (Throwable t) {
+                    recordFailure(t instanceof IOException io ? io : new IOException("background flush failed: " + t, t));
+                    LOG.log(Level.ERROR, "background flush failed; writes are disabled until the store is reopened", t);
+                    if (t instanceof Error error) {
+                        throw error;
+                    }
+                } finally {
+                    mutex.lock();
+                    bgBusy = false;
+                    bgDone.signalAll();
+                }
+            }
+        } finally {
+            bgDone.signalAll();
+            mutex.unlock();
+        }
+    }
+
+    /**
+     * Stops the background thread and waits for it to exit. With {@code drain}, first waits until the
+     * pending flush, if any, is done (or has failed). Idempotent.
+     */
+    private void stopBackgroundWork(boolean drain) {
+        mutex.lock();
+        try {
+            if (drain) {
+                while (imm != null && bgError.get() == null && !shuttingDown) {
+                    bgDone.awaitUninterruptibly();
+                }
+            }
+            shuttingDown = true;
+            bgWork.signalAll();
+        } finally {
+            mutex.unlock();
+        }
+        joinUninterruptibly(bgThread);
+    }
+
+    /**
+     * Writes {@code table} as a level-0 table and installs it with {@code logNumberAfter}, the first
+     * log whose contents are not in any table. The order is what makes a crash at any point safe:
+     * table written and synced, then the MANIFEST that refers to it, then the old logs deleted. Runs
+     * on the background thread, or at close once that thread has stopped.
+     */
+    private void flushImmutable(MemTable table, long logNumberAfter) throws IOException {
+        FileMeta meta = writeLevel0Table(env, dir, options, versions.newFileNumber(), table);
         CrashPoints.hit("flush.after-table-write");
         versions.logAndApply(new VersionEdit().addFile(0, meta).setLogNumber(logNumberAfter));
         CrashPoints.hit("flush.after-manifest");
-        imm = null;
-        installSuperVersion();
+        mutex.lock();
+        try {
+            imm = null;
+            installSuperVersion();
+        } finally {
+            mutex.unlock();
+        }
         stats.recordFlush(meta.size());
         deleteObsoleteFiles(env, dir, versions, false);
     }
@@ -674,7 +833,8 @@ public final class LsmStore implements KvStore {
      * {@code orphanTables}, which only recovery may use, also deletes tables the MANIFEST doesn't list:
      * left by a crash between writing a table and recording it. At runtime such a table may be a flush
      * or compaction output about to be recorded, and replaced tables are deleted by their handles once
-     * no reader holds them.
+     * no reader holds them. A file that can't be deleted is only logged (as LevelDB does): it is
+     * garbage, not state, and the next sweep retries.
      */
     private static void deleteObsoleteFiles(Env env, Path dir, VersionSet versions, boolean orphanTables)
             throws IOException {
@@ -687,10 +847,14 @@ public final class LsmStore implements KvStore {
                 continue;
             }
             ParsedName n = name.get();
-            if (n.type() == FileType.LOG && n.number() < oldestNeededLog) {
-                env.delete(path);
-            } else if (orphanTables && n.type() == FileType.TABLE && !live.contains(n.number())) {
-                env.delete(path);
+            boolean obsolete = n.type() == FileType.LOG && n.number() < oldestNeededLog
+                    || orphanTables && n.type() == FileType.TABLE && !live.contains(n.number());
+            if (obsolete) {
+                try {
+                    env.delete(path);
+                } catch (IOException e) {
+                    LOG.log(Level.WARNING, "could not delete obsolete file " + path.getFileName(), e);
+                }
             }
         }
     }
@@ -702,10 +866,41 @@ public final class LsmStore implements KvStore {
             log.sync();
             stats.recordWalSync();
         } catch (IOException e) {
-            writeFailure = e;
+            recordFailure(e);
             throw e;
         } finally {
             walLock.unlock();
+        }
+    }
+
+    /**
+     * Keeps the first failure as {@code bgError}, after which writes fail fast, and wakes anyone
+     * waiting for background work so they see it.
+     */
+    private void recordFailure(IOException e) {
+        if (bgError.compareAndSet(null, e)) {
+            stats.recordBackgroundError(e);
+        }
+        mutex.lock();
+        try {
+            bgDone.signalAll();
+        } finally {
+            mutex.unlock();
+        }
+    }
+
+    private static void joinUninterruptibly(Thread thread) {
+        boolean interrupted = false;
+        while (true) {
+            try {
+                thread.join();
+                break;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -717,7 +912,7 @@ public final class LsmStore implements KvStore {
                 } catch (InterruptedException e) {
                     return;
                 }
-                if (closed.get() || writeFailure != null) {
+                if (closed.get() || bgError.get() != null) {
                     return;
                 }
                 try {
@@ -737,7 +932,7 @@ public final class LsmStore implements KvStore {
     }
 
     private void throwIfFailed() throws IOException {
-        IOException failure = writeFailure;
+        IOException failure = bgError.get();
         if (failure != null) {
             throw new IOException("writes are disabled after a failure: " + failure.getMessage(), failure);
         }

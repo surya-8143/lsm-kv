@@ -24,6 +24,10 @@ import java.util.SplittableRandom;
  * open handle, deletes files whose creation never became durable, and cuts the rest back to their
  * synced length, or to a random point in the unsynced tail, which produces torn records.
  *
+ * <p>After a power loss the power stays off until the next {@link #lock} (the next store open is the
+ * reboot): creating, deleting, renaming or truncating files fails, so a background thread of the
+ * abandoned store can't change the disk between the loss and its {@code close()}.
+ *
  * <p>{@code fakeSync} records syncs without calling {@code force()}, so tests can do thousands of
  * "durable" writes per second; the bookkeeping is what the simulation relies on.
  *
@@ -39,6 +43,7 @@ public final class FaultInjectionEnv implements Env {
     private final List<Handle> openHandles = new ArrayList<>();
     private long writeBudget = Long.MAX_VALUE;
     private boolean failSyncs;
+    private boolean poweredOff;
     private long syncCount;
 
     /** Durability bookkeeping for one file written through this env. */
@@ -88,9 +93,10 @@ public final class FaultInjectionEnv implements Env {
      * Simulates power loss. Every open handle becomes unusable, files whose creation wasn't made
      * durable disappear, and every other file is cut back to its synced length plus, when
      * {@code random} is given, a random number of its unsynced bytes. Afterwards every surviving file
-     * counts as durable.
+     * counts as durable, and the power stays off until the next {@link #lock}.
      */
     public synchronized void simulatePowerLoss(SplittableRandom random) throws IOException {
+        poweredOff = true;
         for (Handle handle : openHandles) {
             handle.invalidate();
         }
@@ -116,6 +122,7 @@ public final class FaultInjectionEnv implements Env {
 
     @Override
     public synchronized WritableFile newWritableFile(Path path) throws IOException {
+        checkPower();
         FileState previous = files.get(path);
         boolean entryAlreadyDurable = Files.exists(path) && (previous == null || previous.creationDurable);
         WritableFile file = delegate.newWritableFile(path);
@@ -154,12 +161,14 @@ public final class FaultInjectionEnv implements Env {
 
     @Override
     public synchronized void delete(Path path) throws IOException {
+        checkPower();
         delegate.delete(path);
         files.remove(path);
     }
 
     @Override
     public synchronized void rename(Path from, Path to) throws IOException {
+        checkPower();
         delegate.rename(from, to);
         FileState state = files.remove(from);
         if (state == null) {
@@ -177,6 +186,7 @@ public final class FaultInjectionEnv implements Env {
 
     @Override
     public synchronized void syncDir(Path dir) throws IOException {
+        checkPower();
         if (!fakeSync) {
             delegate.syncDir(dir);
         }
@@ -189,6 +199,7 @@ public final class FaultInjectionEnv implements Env {
 
     @Override
     public synchronized void truncate(Path path, long size) throws IOException {
+        checkPower();
         delegate.truncate(path, size);
         FileState state = files.get(path);
         if (state != null) {
@@ -199,10 +210,17 @@ public final class FaultInjectionEnv implements Env {
 
     @Override
     public synchronized DirLock lock(Path path) throws IOException {
+        poweredOff = false;
         DirLock lock = delegate.lock(path);
         TrackedLock tracked = new TrackedLock(lock);
         openHandles.add(tracked);
         return tracked;
+    }
+
+    private void checkPower() throws IOException {
+        if (poweredOff) {
+            throw new IOException("the power is off (simulated power loss)");
+        }
     }
 
     /** A writable file whose appends and syncs update the bookkeeping. */

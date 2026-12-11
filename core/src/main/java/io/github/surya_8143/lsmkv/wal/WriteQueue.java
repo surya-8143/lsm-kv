@@ -41,8 +41,10 @@ public final class WriteQueue {
     public interface Committer {
 
         /**
-         * Called by each leader with the queue lock held, before its group is formed. The store uses
-         * it to make sure there is room in the memtable (and, later, to stall writes).
+         * Called by each leader before its group is formed, without the queue lock: the leader stays
+         * at the head of the queue, so no other leader runs meanwhile, while writers that arrive
+         * during a stall can still queue up and join the group. The store uses it to make room in the
+         * memtable and to stall writes while background work catches up.
          */
         void makeRoomForWrite() throws IOException;
 
@@ -132,7 +134,12 @@ public final class WriteQueue {
         List<Writer> group = List.of(leader);
         Throwable failure = null;
         try {
-            committer.makeRoomForWrite();
+            lock.unlock();
+            try {
+                committer.makeRoomForWrite();
+            } finally {
+                lock.lock();
+            }
             group = formGroup(leader);
             WriteBatch merged = leader.batch;
             boolean sync = leader.sync;
