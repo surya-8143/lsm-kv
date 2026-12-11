@@ -1,0 +1,138 @@
+package io.github.surya_8143.lsmkv.sstable;
+
+import io.github.surya_8143.lsmkv.CorruptionException;
+import io.github.surya_8143.lsmkv.env.Env;
+import io.github.surya_8143.lsmkv.env.RandomReadFile;
+import io.github.surya_8143.lsmkv.memtable.Value;
+import io.github.surya_8143.lsmkv.util.Bytes;
+import java.io.Closeable;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.file.Path;
+
+/**
+ * Reads an SSTable written by {@link TableBuilder}.
+ *
+ * <p>{@link #open} reads only the footer and the index; data blocks are read on demand. A point
+ * lookup binary-searches the in-memory index for the one block that may hold the key, reads it with
+ * a single positional read, verifies its checksum and searches it. Immutable after opening and safe to
+ * share between threads.
+ */
+public final class TableReader implements Closeable {
+
+    private final Path path;
+    private final long number;
+    private final RandomReadFile file;
+    private final Footer footer;
+    private final IndexBlock index;
+
+    private TableReader(Path path, long number, RandomReadFile file, Footer footer, IndexBlock index) {
+        this.path = path;
+        this.number = number;
+        this.file = file;
+        this.footer = footer;
+        this.index = index;
+    }
+
+    /**
+     * Opens table number {@code number} at {@code path}, verifying the footer and the index.
+     *
+     * @throws CorruptionException if the file is not a valid table
+     */
+    public static TableReader open(Env env, Path path, long number) throws IOException {
+        RandomReadFile file = env.openRandomRead(path);
+        try {
+            long size = file.size();
+            if (size < Footer.SIZE) {
+                throw new CorruptionException("%s is %d bytes, too short to be a table".formatted(path.getFileName(), size));
+            }
+            Footer footer = Footer.decode(read(file, size - Footer.SIZE, Footer.SIZE));
+            long dataEnd = footer.bloomOffset();
+            if (footer.bloomOffset() + footer.bloomLength() > footer.indexOffset()
+                    || footer.indexOffset() + footer.indexLength() != size - Footer.SIZE) {
+                throw new CorruptionException("%s: footer offsets don't match the file size".formatted(path.getFileName()));
+            }
+            IndexBlock index = IndexBlock.decode(read(file, footer.indexOffset(), footer.indexLength()));
+            long expected = 0;
+            for (int i = 0; i < index.count(); i++) {
+                if (index.offset(i) != expected || index.size(i) <= 0) {
+                    throw new CorruptionException("%s: index entry %d points outside the data".formatted(path.getFileName(), i));
+                }
+                expected += index.size(i);
+            }
+            if (expected != dataEnd) {
+                throw new CorruptionException("%s: data blocks end at %d but the footer says %d"
+                        .formatted(path.getFileName(), expected, dataEnd));
+            }
+            return new TableReader(path, number, file, footer, index);
+        } catch (IOException | RuntimeException e) {
+            file.close();
+            throw e;
+        }
+    }
+
+    /**
+     * Returns the value or tombstone stored for {@code key}, or {@code null} if this table doesn't
+     * contain it.
+     */
+    public Value get(byte[] key) throws IOException {
+        int block = index.find(key);
+        if (block == index.count()) {
+            return null;
+        }
+        BlockIterator it = readBlock(block).iterator();
+        it.seek(key);
+        return it.isValid() && Bytes.compare(it.key(), key) == 0 ? it.value() : null;
+    }
+
+    /** Returns an unpositioned cursor over every entry, tombstones included. */
+    public TableIterator iterator() {
+        return new TableIterator(this);
+    }
+
+    /** Reads and verifies data block {@code i}. */
+    Block readBlock(int i) throws IOException {
+        try {
+            return new Block(read(file, index.offset(i), index.size(i)));
+        } catch (CorruptionException e) {
+            throw new CorruptionException("%s, block %d at offset %d: %s"
+                    .formatted(path.getFileName(), i, index.offset(i), e.getMessage()), e);
+        }
+    }
+
+    /** Returns the table's file number. */
+    public long number() {
+        return number;
+    }
+
+    /** Returns the number of entries recorded in the footer. */
+    public long entries() {
+        return footer.entries();
+    }
+
+    /** Returns the number of data blocks. */
+    public int blockCount() {
+        return index.count();
+    }
+
+    /** Returns the footer, for inspection tools. */
+    public Footer footer() {
+        return footer;
+    }
+
+    /** Returns the index, for inspection tools and iterators. */
+    public IndexBlock index() {
+        return index;
+    }
+
+    @Override
+    public void close() throws IOException {
+        file.close();
+    }
+
+    private static byte[] read(RandomReadFile file, long position, int length) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(length);
+        file.read(position, buf);
+        return buf.array();
+    }
+}
