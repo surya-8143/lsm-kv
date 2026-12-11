@@ -54,3 +54,39 @@ Our `get` has the widest interval: fork 2 averaged 6.4 µs while forks 1 and 3 a
 **Methodology note.** The first run used no GC between iterations, 2 forks and no pinning. The skip list's `put` iterations drifted from 2.3 µs to 4.7 µs within a fork (garbage from earlier fills piling up), and forks disagreed by up to 40%. Adding `-gc true`, pinning and a third fork removed the drift and cut the `put` error from ±24% to ±10% for the skip list and from ±12% to ±5% for `ConcurrentSkipListMap`; `TreeMap`'s stayed below ±10% (±6% → ±9%). The ranking of the three structures was the same in both runs.
 
 JMH 1.37 prints `sun.misc.Unsafe` deprecation warnings on JDK 25; they come from JMH itself and don't affect the results.
+
+## The cost of durability: `DbBench fillrandom` (Phase 2)
+
+**Question:** what does each sync policy cost, and how much does group commit recover?
+
+**Setup:**
+- Random 16-byte keys, 100-byte values; the store is the Phase 2 `LsmStore` (WAL plus memtable, no tables yet).
+- Each run is a fresh directory on NTFS (`D:`), after a warm-up run of 10% of the operations.
+- Per-operation latency is recorded in HdrHistogram. Threads are not pinned, because 16 writer threads exceed the 4 performance-core threads.
+- One run per configuration; Phase 6 repeats these with medians of 3.
+
+```
+java -cp bench/target/bench.jar io.github.surya_8143.lsmkv.bench.DbBench --workload fillrandom \
+     --num 100000 --threads 1,4,16 --value-size 100 --sync every --out bench-results/fillrandom.csv
+```
+
+**Durable writes (`--sync every`, 100k puts, 2026-12-11):**
+
+| Threads | ops/s | Writes per fsync | p50 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| 1 | 554 | 1.0 | 2.27 ms | 3.48 ms | 5.62 ms |
+| 4 | 1,380 | 2.5 | 2.63 ms | 6.48 ms | 8.65 ms |
+| 16 | 3,104 | 8.5 | 5.39 ms | 7.15 ms | 9.99 ms |
+
+Group commit turns 16 concurrent writers into 8.5 writes per fsync and 5.6× the throughput of one writer. Latency rises with threads because each writer waits for the group ahead of it, then for its own group's fsync.
+
+**Fsync latency depends on the run.** A 10,000-put single-thread run measured p50 0.49 ms (1,926 ops/s), against 2.27 ms over 100,000 puts. Per-sync cost grew as the log grew to about 14 MB in one session. Likely causes are NTFS metadata updates on each file extension, or the SSD's write cache filling. In Phase 3 the log rotates at the 4 MiB memtable size, and this will be re-measured there.
+
+**Unsynced writes (1M puts, 2026-12-11):**
+
+| Policy | 1 thread | 4 threads | 16 threads |
+|---|---|---|---|
+| `none` | 223,530 ops/s (p50 3.5 µs) | 114,053 ops/s | 90,746 ops/s |
+| `periodic` (1 s) | 173,863 ops/s (p50 3.9 µs) | 105,602 ops/s | 100,565 ops/s |
+
+Without fsync there is no I/O to share, so group commit is pure coordination cost: every write passes through one leader, and throughput falls as threads are added. `periodic` and `none` are equivalent apart from 5–9 background syncs per run. The 100k-put versions of these runs lasted under a second and varied by ±40% between configurations, which is too short to trust, so the 1M-put runs are reported. All runs show a few maximum latencies of 15–50 ms, consistent with JIT compilation or GC pauses; Phase 6 adds GC logging to attribute them.
