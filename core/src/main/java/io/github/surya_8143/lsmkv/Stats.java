@@ -38,6 +38,11 @@ public final class Stats {
     private final LongAdder cacheHits = new LongAdder();
     private final LongAdder cacheMisses = new LongAdder();
     private final LongAdder cacheEvictions = new LongAdder();
+    private final LongAdder leakedIterators = new LongAdder();
+    private final LongAdder slowdownStalls = new LongAdder();
+    private final LongAdder memtableStalls = new LongAdder();
+    private final LongAdder level0Stalls = new LongAdder();
+    private final LongAdder stallNanos = new LongAdder();
 
     /** Creates zeroed counters. */
     public Stats() {
@@ -149,6 +154,54 @@ public final class Stats {
     /** Blocks evicted from the block cache to make room. */
     public long cacheEvictions() {
         return cacheEvictions.sum();
+    }
+
+    /** Scan iterators that were garbage collected without being closed (each pinned its tables until then). */
+    public long leakedIterators() {
+        return leakedIterators.sum();
+    }
+
+    /** Writes delayed by 1 ms because level 0 reached {@code l0SlowdownTrigger}. */
+    public long slowdownStalls() {
+        return slowdownStalls.sum();
+    }
+
+    /** Times a write waited because the memtable was full and the previous one was still being flushed. */
+    public long memtableStalls() {
+        return memtableStalls.sum();
+    }
+
+    /** Times a write waited because level 0 reached {@code l0StopTrigger}. */
+    public long level0Stalls() {
+        return level0Stalls.sum();
+    }
+
+    /** Total time writes spent delayed or waiting, in nanoseconds. */
+    public long stallNanos() {
+        return stallNanos.sum();
+    }
+
+    /** Records an iterator the cleaner found unclosed. */
+    public void recordLeakedIterator() {
+        leakedIterators.increment();
+    }
+
+    /** Records a 1 ms slowdown delay that lasted {@code nanos}. */
+    public void recordSlowdownStall(long nanos) {
+        slowdownStalls.increment();
+        stallNanos.add(nanos);
+    }
+
+    /** Records a wait for the immutable memtable's flush that lasted {@code nanos}. */
+    public void recordMemtableStall(long nanos) {
+        memtableStalls.increment();
+        stallNanos.add(nanos);
+    }
+
+    /** Records a wait for level 0 to shrink below the stop trigger that lasted {@code nanos}. */
+    public void recordLevel0Stall(long nanos) {
+        level0Stalls.increment();
+        stallNanos.add(nanos);
     }
 
     /** Records a block cache hit. */
@@ -274,6 +327,11 @@ public final class Stats {
         out.put("cache_hits", cacheHits());
         out.put("cache_misses", cacheMisses());
         out.put("cache_evictions", cacheEvictions());
+        out.put("leaked_iterators", leakedIterators());
+        out.put("slowdown_stalls", slowdownStalls());
+        out.put("memtable_stalls", memtableStalls());
+        out.put("level0_stalls", level0Stalls());
+        out.put("stall_micros", stallNanos() / 1_000);
         return out;
     }
 

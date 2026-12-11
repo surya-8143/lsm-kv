@@ -8,8 +8,10 @@ import io.github.surya_8143.lsmkv.env.FileNames;
 import io.github.surya_8143.lsmkv.env.FileNames.FileType;
 import io.github.surya_8143.lsmkv.env.FileNames.ParsedName;
 import io.github.surya_8143.lsmkv.iterator.InternalIterator;
+import io.github.surya_8143.lsmkv.iterator.LevelIterator;
 import io.github.surya_8143.lsmkv.iterator.MergingIterator;
 import io.github.surya_8143.lsmkv.iterator.RangeIterator;
+import io.github.surya_8143.lsmkv.iterator.SortedArrayIterator;
 import io.github.surya_8143.lsmkv.memtable.MemTable;
 import io.github.surya_8143.lsmkv.memtable.MemTableIterator;
 import io.github.surya_8143.lsmkv.memtable.Value;
@@ -35,9 +37,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -403,33 +403,46 @@ public final class LsmStore implements KvStore {
         return value.tombstone() ? null : value.bytes().clone();
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The iterator sees the store as of this call. It pins the current super version, so the
+     * tables it reads stay open, and on disk, until it is closed, even if a flush or compaction
+     * replaces them; it reads them lazily. The active memtable's part of the range is copied while
+     * holding the memtable lock (writers may change the memtable meanwhile; Phase 5.4 removes the
+     * copy). Close iterators before closing the store: an open one keeps its tables open.
+     */
     @Override
     public KvIterator scan(byte[] startInclusive, byte[] endExclusive) throws IOException {
         ensureOpen();
-        List<KvEntry> entries = new ArrayList<>();
         SuperVersion sv = acquireSuperVersion();
-        memLock.readLock().lock();
         try {
             List<InternalIterator> sources = new ArrayList<>();
-            sources.add(sv.mem().iterator());
+            memLock.readLock().lock();
+            try {
+                sources.add(SortedArrayIterator.copyOf(sv.mem().iterator(), startInclusive, endExclusive));
+            } finally {
+                memLock.readLock().unlock();
+            }
             if (sv.imm() != null) {
                 sources.add(sv.imm().iterator());
             }
             Version version = sv.version();
-            for (int level = 0; level < version.numLevels(); level++) {
-                for (TableHandle table : version.handles(level)) {
-                    sources.add(table.reader().iterator());
+            for (TableHandle table : version.handles(0)) {
+                sources.add(table.reader().iterator());
+            }
+            for (int level = 1; level < version.numLevels(); level++) {
+                if (!version.handles(level).isEmpty()) {
+                    sources.add(new LevelIterator(version.handles(level)));
                 }
             }
-            try (RangeIterator range = new RangeIterator(new MergingIterator(sources), startInclusive, endExclusive)) {
-                range.forEachRemaining(entries::add);
-            }
-        } finally {
-            memLock.readLock().unlock();
+            RangeIterator range = new RangeIterator(new MergingIterator(sources), startInclusive, endExclusive);
+            stats.recordScan();
+            return new StoreIterator(range, sv, stats);
+        } catch (IOException | RuntimeException e) {
             sv.unref();
+            throw e;
         }
-        stats.recordScan();
-        return new SnapshotIterator(entries);
     }
 
     /** Pins the current super version; the caller must {@link SuperVersion#unref()} it. */
@@ -481,6 +494,14 @@ public final class LsmStore implements KvStore {
     /** Returns the current table layout. For tests and tools. */
     public Version versionForTesting() {
         return versions.current();
+    }
+
+    /**
+     * Returns how many scan iterators, across every store in this JVM, are neither closed nor yet
+     * reclaimed by the leak cleaner. For tests.
+     */
+    public static long openIteratorsForTesting() {
+        return StoreIterator.openCount();
     }
 
     /** Returns how many table handles are open; zero after close. For tests. */
@@ -749,33 +770,6 @@ public final class LsmStore implements KvStore {
             resource.close();
         } catch (Exception e) {
             primary.addSuppressed(e);
-        }
-    }
-
-    /** Iterates entries a scan copied out while holding the memtable read lock. */
-    private static final class SnapshotIterator implements KvIterator {
-        private Iterator<KvEntry> entries;
-
-        SnapshotIterator(List<KvEntry> entries) {
-            this.entries = entries.iterator();
-        }
-
-        @Override
-        public boolean hasNext() {
-            return entries != null && entries.hasNext();
-        }
-
-        @Override
-        public KvEntry next() {
-            if (!hasNext()) {
-                throw new NoSuchElementException();
-            }
-            return entries.next();
-        }
-
-        @Override
-        public void close() {
-            entries = null;
         }
     }
 }
