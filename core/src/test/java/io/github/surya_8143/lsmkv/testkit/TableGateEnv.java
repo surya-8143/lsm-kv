@@ -17,9 +17,16 @@ public final class TableGateEnv extends ForwardingEnv {
     private volatile CountDownLatch gate;
     private volatile boolean failTables;
     private final AtomicInteger waiting = new AtomicInteger();
+    private final AtomicInteger passesLeft = new AtomicInteger();
 
     /** Makes table creation block until {@link #openGate()}. */
     public void closeGate() {
+        closeGateAfter(0);
+    }
+
+    /** Lets {@code tables} more tables be created, then blocks the rest until {@link #openGate()}. */
+    public void closeGateAfter(int tables) {
+        passesLeft.set(tables);
         gate = new CountDownLatch(1);
     }
 
@@ -49,7 +56,7 @@ public final class TableGateEnv extends ForwardingEnv {
                 throw new IOException("injected table write failure");
             }
             CountDownLatch g = gate;
-            if (g != null) {
+            if (g != null && passesLeft.getAndDecrement() <= 0) {
                 waiting.incrementAndGet();
                 try {
                     if (!g.await(30, TimeUnit.SECONDS)) {

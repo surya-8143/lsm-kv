@@ -44,11 +44,18 @@ public final class Stats {
     private final LongAdder level0Stalls = new LongAdder();
     private final LongAdder stallNanos = new LongAdder();
     private volatile String backgroundError;
+    private final LongAdder[] compactions = new LongAdder[Options.MAX_LEVELS_LIMIT];
+    private final LongAdder[] compactionBytesRead = new LongAdder[Options.MAX_LEVELS_LIMIT];
+    private final LongAdder[] compactionBytesWritten = new LongAdder[Options.MAX_LEVELS_LIMIT];
+    private final LongAdder trivialMoves = new LongAdder();
 
     /** Creates zeroed counters. */
     public Stats() {
-        for (int i = 0; i < getsFromLevel.length; i++) {
+        for (int i = 0; i < Options.MAX_LEVELS_LIMIT; i++) {
             getsFromLevel[i] = new LongAdder();
+            compactions[i] = new LongAdder();
+            compactionBytesRead[i] = new LongAdder();
+            compactionBytesWritten[i] = new LongAdder();
         }
     }
 
@@ -193,6 +200,63 @@ public final class Stats {
     /** Records the failure that disabled writes. */
     public void recordBackgroundError(Throwable failure) {
         backgroundError = String.valueOf(failure);
+    }
+
+    /** Compactions (trivial moves included) whose inputs came from {@code level} into the next one. */
+    public long compactions(int level) {
+        return compactions[level].sum();
+    }
+
+    /** Bytes of tables on {@code level} that compactions read. */
+    public long compactionBytesRead(int level) {
+        return compactionBytesRead[level].sum();
+    }
+
+    /** Bytes of tables that compactions wrote to {@code level}. */
+    public long compactionBytesWritten(int level) {
+        return compactionBytesWritten[level].sum();
+    }
+
+    /** Bytes compactions read, over all levels. */
+    public long compactionBytesRead() {
+        return sum(compactionBytesRead);
+    }
+
+    /** Bytes compactions wrote, over all levels. */
+    public long compactionBytesWritten() {
+        return sum(compactionBytesWritten);
+    }
+
+    /** Compactions over all levels. */
+    public long compactions() {
+        return sum(compactions);
+    }
+
+    /** Compactions that just moved a table one level down, rewriting nothing. */
+    public long trivialMoves() {
+        return trivialMoves.sum();
+    }
+
+    /** Records a compaction from {@code level}; byte counts are per level, indexed like the stats. */
+    public void recordCompaction(int level, long readFromLevel, long readFromNext, long written) {
+        compactions[level].increment();
+        compactionBytesRead[level].add(readFromLevel);
+        compactionBytesRead[level + 1].add(readFromNext);
+        compactionBytesWritten[level + 1].add(written);
+    }
+
+    /** Records a trivial move from {@code level} to the next one. */
+    public void recordTrivialMove(int level) {
+        compactions[level].increment();
+        trivialMoves.increment();
+    }
+
+    private static long sum(LongAdder[] adders) {
+        long total = 0;
+        for (LongAdder a : adders) {
+            total += a.sum();
+        }
+        return total;
     }
 
     /** Records an iterator the cleaner found unclosed. */
@@ -341,6 +405,16 @@ public final class Stats {
         out.put("cache_hits", cacheHits());
         out.put("cache_misses", cacheMisses());
         out.put("cache_evictions", cacheEvictions());
+        for (int level = 0; level < compactions.length; level++) {
+            out.put("compactions_l" + level, compactions(level));
+        }
+        for (int level = 0; level < compactions.length; level++) {
+            out.put("compaction_read_bytes_l" + level, compactionBytesRead(level));
+        }
+        for (int level = 0; level < compactions.length; level++) {
+            out.put("compaction_written_bytes_l" + level, compactionBytesWritten(level));
+        }
+        out.put("trivial_moves", trivialMoves());
         out.put("leaked_iterators", leakedIterators());
         out.put("slowdown_stalls", slowdownStalls());
         out.put("memtable_stalls", memtableStalls());

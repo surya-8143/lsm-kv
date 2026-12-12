@@ -69,7 +69,8 @@ public final class Version {
     /**
      * Returns a new version, with one reference owned by the caller, that has {@code edit}'s deletions
      * and additions applied. Added tables are opened with {@code opener}; if anything fails, the ones
-     * already opened are closed again.
+     * already opened are closed again. A file that the edit deletes and adds back (a trivial move to
+     * another level) keeps its open handle.
      *
      * @throws IllegalStateException if the edit deletes a file that isn't there or adds a file number
      *     that already exists
@@ -80,11 +81,13 @@ public final class Version {
         for (List<TableHandle> level : levels) {
             next.add(new ArrayList<>(level));
         }
+        Map<Long, TableHandle> removed = new HashMap<>();
         for (VersionEdit.DeletedFile d : edit.deleted()) {
-            boolean removed = next.get(checkLevel(d.level())).removeIf(h -> h.number() == d.number());
-            if (!removed) {
+            TableHandle handle = handle(checkLevel(d.level()), d.number());
+            if (handle == null || !next.get(d.level()).remove(handle)) {
                 throw new IllegalStateException("edit deletes file %d, which is not on level %d".formatted(d.number(), d.level()));
             }
+            removed.put(d.number(), handle);
         }
         Set<Long> numbers = new HashSet<>();
         next.forEach(level -> level.forEach(h -> numbers.add(h.number())));
@@ -98,8 +101,11 @@ public final class Version {
         List<TableHandle> opened = new ArrayList<>();
         try {
             for (VersionEdit.LeveledFile a : edit.added()) {
-                TableHandle handle = opener.open(a.file());
-                opened.add(handle);
+                TableHandle moved = removed.get(a.file().number());
+                TableHandle handle = moved != null ? moved : opener.open(a.file());
+                if (moved == null) {
+                    opened.add(handle);
+                }
                 next.get(a.level()).add(handle);
             }
         } catch (IOException | RuntimeException e) {

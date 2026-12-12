@@ -84,6 +84,26 @@ class TableHandleTest {
     }
 
     @Test
+    void aTrivialMoveKeepsTheOpenHandleAndTheFile() throws IOException {
+        TableCache tables = new TableCache(NioEnv.INSTANCE, dir, new Stats(), null);
+        VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7, tables, true);
+        versions.recover();
+        FileMeta meta = writeTable(1, "k");
+        versions.logAndApply(new VersionEdit().addFile(0, meta));
+        TableHandle before = versions.current().handles(0).getFirst();
+
+        versions.logAndApply(new VersionEdit().deleteFile(0, 1).addFile(1, meta));
+
+        assertThat(versions.current().handles(1).getFirst()).as("the same open table").isSameAs(before);
+        assertThat(before.isObsolete()).isFalse();
+        assertThat(tables.openHandles()).isEqualTo(1);
+        assertThat(Files.exists(FileNames.tableFile(dir, 1))).isTrue();
+        versions.close();
+        assertThat(Files.exists(FileNames.tableFile(dir, 1))).as("still live: not deleted at shutdown").isTrue();
+        assertThat(tables.openHandles()).isZero();
+    }
+
+    @Test
     void anEditThatFailsToOpenATableClosesTheOnesItOpened() throws IOException {
         TableCache tables = new TableCache(NioEnv.INSTANCE, dir, new Stats(), null);
         VersionSet versions = new VersionSet(NioEnv.INSTANCE, dir, 7, tables, true);

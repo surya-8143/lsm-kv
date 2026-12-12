@@ -107,7 +107,7 @@ public final class TableReader implements Closeable {
         Value result = null;
         int block = index.find(key);
         if (block < index.count()) {
-            BlockIterator it = readBlock(block).iterator();
+            BlockIterator it = readBlock(block, true).iterator();
             it.seek(key);
             if (it.isValid() && Bytes.compare(it.key(), key) == 0) {
                 result = it.value();
@@ -121,15 +121,28 @@ public final class TableReader implements Closeable {
 
     /** Returns an unpositioned cursor over every entry, tombstones included. */
     public TableIterator iterator() {
-        return new TableIterator(this);
+        return new TableIterator(this, true);
     }
 
     /**
-     * Returns data block {@code i}: from the cache if present, otherwise read from disk, verified, and
-     * cached. Concurrent misses on the same block may both read it; the second put just replaces the
-     * first, so the only cost is a duplicate read.
+     * Returns a cursor for a compaction: it reads every block straight from disk, without looking in
+     * the block cache or filling it, so that a compaction streaming through many tables doesn't evict
+     * the blocks that reads are using (LevelDB's {@code fill_cache = false}). Its reads aren't counted
+     * in {@link Stats#blockReads()}; compactions have their own byte counters.
      */
-    Block readBlock(int i) throws IOException {
+    public TableIterator compactionIterator() {
+        return new TableIterator(this, false);
+    }
+
+    /**
+     * Returns data block {@code i}: with {@code useCache}, from the cache if present, otherwise read
+     * from disk, verified, and cached. Concurrent misses on the same block may both read it; the second
+     * put just replaces the first, so the only cost is a duplicate read.
+     */
+    Block readBlock(int i, boolean useCache) throws IOException {
+        if (!useCache) {
+            return readFromDisk(i);
+        }
         BlockKey key = null;
         if (cache != null) {
             key = new BlockKey(number, index.offset(i));
@@ -141,17 +154,20 @@ public final class TableReader implements Closeable {
             stats.recordCacheMiss();
         }
         stats.recordBlockRead();
-        Block block;
-        try {
-            block = new Block(read(file, index.offset(i), index.size(i)));
-        } catch (CorruptionException e) {
-            throw new CorruptionException("%s, block %d at offset %d: %s"
-                    .formatted(path.getFileName(), i, index.offset(i), e.getMessage()), e);
-        }
+        Block block = readFromDisk(i);
         if (cache != null) {
             cache.put(key, block);
         }
         return block;
+    }
+
+    private Block readFromDisk(int i) throws IOException {
+        try {
+            return new Block(read(file, index.offset(i), index.size(i)));
+        } catch (CorruptionException e) {
+            throw new CorruptionException("%s, block %d at offset %d: %s"
+                    .formatted(path.getFileName(), i, index.offset(i), e.getMessage()), e);
+        }
     }
 
     /** Returns the table's file number. */

@@ -2,6 +2,9 @@ package io.github.surya_8143.lsmkv;
 
 import io.github.surya_8143.lsmkv.cache.BlockKey;
 import io.github.surya_8143.lsmkv.cache.ShardedLruCache;
+import io.github.surya_8143.lsmkv.compaction.Compaction;
+import io.github.surya_8143.lsmkv.compaction.CompactionJob;
+import io.github.surya_8143.lsmkv.compaction.CompactionPicker;
 import io.github.surya_8143.lsmkv.env.DirLock;
 import io.github.surya_8143.lsmkv.env.Env;
 import io.github.surya_8143.lsmkv.env.FileNames;
@@ -41,6 +44,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
@@ -112,6 +116,14 @@ public final class LsmStore implements KvStore {
     private boolean bgBusy;
     /** Tells the background thread to exit; guarded by {@code mutex}. */
     private boolean shuttingDown;
+    /** A manual compaction of everything was requested and hasn't finished; guarded by {@code mutex}. */
+    private boolean manualCompaction;
+    /** Whether the last manual compaction ran to completion; guarded by {@code mutex}. */
+    private boolean manualCompactionDone;
+    /** Set at close: no new compactions, and a running one is abandoned. */
+    private volatile boolean stopCompactions;
+    private final CompactionPicker picker;
+    private final CompactionJob compactionJob;
     private final Thread bgThread;
 
     private LsmStore(Path dir, Options options, Stats stats, DirLock dirLock, VersionSet versions,
@@ -128,6 +140,8 @@ public final class LsmStore implements KvStore {
         this.writeQueue = new WriteQueue(new Committer());
         this.periodicSyncer = options.syncPolicy() instanceof SyncPolicy.Periodic(Duration interval)
                 ? startPeriodicSync(interval) : null;
+        this.picker = new CompactionPicker(options);
+        this.compactionJob = new CompactionJob(env, dir, options, versions, stats, () -> stopCompactions);
         this.bgThread = Thread.ofPlatform().daemon().name("lsmkv-bg").start(this::backgroundLoop);
     }
 
@@ -526,16 +540,56 @@ public final class LsmStore implements KvStore {
         });
     }
 
+    /**
+     * Flushes the memtable, then compacts every level into the next, top to bottom, so that all data
+     * ends up merged in the last level with every tombstone dropped. Writes wait meanwhile. The work
+     * runs on the background thread, like any compaction. For tests.
+     *
+     * @throws IOException if a flush or compaction fails, or the store starts closing meanwhile
+     */
+    public void compactAllForTesting() throws IOException {
+        ensureOpen();
+        writeQueue.exclusive(() -> {
+            mutex.lock();
+            try {
+                awaitNoImmutable();
+                if (!mem.isEmpty()) {
+                    rotate();
+                    awaitNoImmutable();
+                }
+                manualCompaction = true;
+                manualCompactionDone = false;
+                bgWork.signal();
+                while (manualCompaction && !stopCompactions) {
+                    throwIfFailed();
+                    bgDone.awaitUninterruptibly();
+                }
+                throwIfFailed();
+                if (!manualCompactionDone) {
+                    manualCompaction = false;
+                    throw new IOException("compaction abandoned: the store is closing");
+                }
+            } finally {
+                mutex.unlock();
+            }
+        });
+    }
+
     /** Waits until the background thread has nothing left to do (or has failed). For tests. */
     public void awaitBackgroundIdleForTesting() {
         mutex.lock();
         try {
-            while ((imm != null || bgBusy) && bgError.get() == null) {
+            while ((bgBusy || hasBackgroundWork()) && bgError.get() == null) {
                 bgDone.awaitUninterruptibly();
             }
         } finally {
             mutex.unlock();
         }
+    }
+
+    /** Returns where the next compaction of {@code level} starts, or {@code null}. For tests. */
+    public byte[] compactPointerForTesting(int level) {
+        return versions.compactPointer(level);
     }
 
     /** Returns the current table layout. For tests and tools. */
@@ -566,6 +620,15 @@ public final class LsmStore implements KvStore {
     public void close() throws IOException {
         if (!closed.compareAndSet(false, true)) {
             return;
+        }
+        // A running compaction is abandoned (it resumes after the next open); flushes still finish.
+        // Wake anyone waiting for a compaction (a writer stalled on level 0, compactAllForTesting).
+        stopCompactions = true;
+        mutex.lock();
+        try {
+            bgDone.signalAll();
+        } finally {
+            mutex.unlock();
         }
         if (periodicSyncer != null) {
             periodicSyncer.interrupt();
@@ -627,23 +690,49 @@ public final class LsmStore implements KvStore {
     private final class Committer implements WriteQueue.Committer {
 
         /**
-         * Makes sure the memtable has room, the LevelDB way: if it's full and the previous one has
-         * been flushed, rotate; if the previous one is still being flushed, wait for the background
-         * thread. Called by the leader, which stays at the head of the write queue meanwhile.
+         * Makes sure the memtable has room, the LevelDB way ({@code DBImpl::MakeRoomForWrite}):
+         * <ol>
+         *   <li>once level 0 reaches {@code l0SlowdownTrigger} files, delay this write by 1 ms (once
+         *       per write), handing the CPU to compaction and spreading the delay over many writes
+         *       instead of one long stop;</li>
+         *   <li>if the memtable has room, go ahead;</li>
+         *   <li>if the previous memtable is still being flushed, wait for it;</li>
+         *   <li>if level 0 has reached {@code l0StopTrigger} files, wait for compaction;</li>
+         *   <li>otherwise rotate.</li>
+         * </ol>
+         * Called by the leader, which stays at the head of the write queue meanwhile. While the store
+         * is closing, compactions stop, so the level-0 stop no longer applies.
          */
         @Override
         public void makeRoomForWrite() throws IOException {
+            boolean allowDelay = true;
             mutex.lock();
             try {
                 while (true) {
                     throwIfFailed();
-                    if (mem.approximateBytes() < options.memtableSize()) {
+                    int level0 = versions.current().files(0).size();
+                    if (allowDelay && level0 >= options.l0SlowdownTrigger()) {
+                        allowDelay = false;
+                        long start = System.nanoTime();
+                        mutex.unlock();
+                        try {
+                            Thread.sleep(1);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            mutex.lock();
+                        }
+                        stats.recordSlowdownStall(System.nanoTime() - start);
+                    } else if (mem.approximateBytes() < options.memtableSize()) {
                         return;
-                    }
-                    if (imm != null) {
+                    } else if (imm != null) {
                         long start = System.nanoTime();
                         bgDone.awaitUninterruptibly();
                         stats.recordMemtableStall(System.nanoTime() - start);
+                    } else if (level0 >= options.l0StopTrigger() && !stopCompactions) {
+                        long start = System.nanoTime();
+                        bgDone.awaitUninterruptibly();
+                        stats.recordLevel0Stall(System.nanoTime() - start);
                     } else {
                         rotate();
                         return;
@@ -749,14 +838,17 @@ public final class LsmStore implements KvStore {
     }
 
     /**
-     * The background thread: waits for work, flushes the immutable memtable (compaction arrives in
-     * step 5.3), then signals {@code bgDone}. After a failure it does nothing more until shutdown.
+     * The background thread. Each step does one thing, in priority order: flush the immutable memtable
+     * (writers may be waiting for it), run a requested manual compaction, or run the compaction the
+     * picker chooses. After each step it signals {@code bgDone} and re-evaluates, so a flush that makes
+     * level 0 due is followed by a compaction. After a failure it does nothing more until shutdown.
+     * Trade-off (as in LevelDB): a long compaction delays the next flush.
      */
     private void backgroundLoop() {
         mutex.lock();
         try {
             while (true) {
-                while (!shuttingDown && (imm == null || bgError.get() != null)) {
+                while (!shuttingDown && !hasBackgroundWork()) {
                     bgWork.awaitUninterruptibly();
                 }
                 if (shuttingDown) {
@@ -764,24 +856,98 @@ public final class LsmStore implements KvStore {
                 }
                 MemTable table = imm;
                 long logNumberAfter = immLogNumber;
+                boolean manual = table == null && manualCompaction;
+                boolean succeeded = false;
                 bgBusy = true;
                 mutex.unlock();
                 try {
-                    flushImmutable(table, logNumberAfter);
+                    if (table != null) {
+                        flushImmutable(table, logNumberAfter);
+                    } else if (manual) {
+                        compactEverything();
+                    } else {
+                        compactOnce();
+                    }
+                    succeeded = true;
+                } catch (CancellationException e) {
+                    LOG.log(Level.DEBUG, "compaction abandoned: the store is closing");
                 } catch (Throwable t) {
-                    recordFailure(t instanceof IOException io ? io : new IOException("background flush failed: " + t, t));
-                    LOG.log(Level.ERROR, "background flush failed; writes are disabled until the store is reopened", t);
+                    String what = table != null ? "flush" : "compaction";
+                    recordFailure(t instanceof IOException io ? io : new IOException("background " + what + " failed: " + t, t));
+                    LOG.log(Level.ERROR, "background " + what + " failed; writes are disabled until the store is reopened", t);
                     if (t instanceof Error error) {
                         throw error;
                     }
                 } finally {
                     mutex.lock();
+                    if (manual) {
+                        manualCompaction = false;
+                        manualCompactionDone = succeeded;
+                    }
                     bgBusy = false;
                     bgDone.signalAll();
                 }
             }
         } finally {
             bgDone.signalAll();
+            mutex.unlock();
+        }
+    }
+
+    /** Returns whether the background thread has something to do. Called with {@code mutex} held. */
+    private boolean hasBackgroundWork() {
+        if (bgError.get() != null) {
+            return false;
+        }
+        if (imm != null) {
+            return true;
+        }
+        if (stopCompactions) {
+            return false;
+        }
+        return manualCompaction || picker.needsCompaction(versions.current());
+    }
+
+    /** Runs the compaction the picker chooses, if any, and installs the result. */
+    private void compactOnce() throws IOException {
+        Version version = versions.acquireCurrent();
+        try {
+            Compaction c = picker.pick(version, versions::compactPointer);
+            if (c == null) {
+                return;
+            }
+            compactionJob.run(c);
+        } finally {
+            version.unref();
+        }
+        installAfterCompaction();
+    }
+
+    /**
+     * Compacts every level into the next, top to bottom, so all data ends up merged in the last level
+     * with every droppable tombstone dropped. For tests ({@link #compactAllForTesting()}).
+     */
+    private void compactEverything() throws IOException {
+        for (int level = 0; level < versions.numLevels() - 1; level++) {
+            Version version = versions.acquireCurrent();
+            try {
+                Compaction c = picker.pickWholeLevel(version, level);
+                if (c == null) {
+                    continue;
+                }
+                compactionJob.run(c);
+            } finally {
+                version.unref();
+            }
+            installAfterCompaction();
+        }
+    }
+
+    private void installAfterCompaction() {
+        mutex.lock();
+        try {
+            installSuperVersion();
+        } finally {
             mutex.unlock();
         }
     }

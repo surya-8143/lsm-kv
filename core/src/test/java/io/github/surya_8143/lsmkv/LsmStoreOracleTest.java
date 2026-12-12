@@ -1,5 +1,6 @@
 package io.github.surya_8143.lsmkv;
 
+import io.github.surya_8143.lsmkv.testkit.NoSyncEnv;
 import io.github.surya_8143.lsmkv.testkit.OracleModel;
 import io.github.surya_8143.lsmkv.testkit.OracleModel.Capability;
 import io.github.surya_8143.lsmkv.testkit.OracleModel.Op;
@@ -23,8 +24,9 @@ import net.jqwik.api.Provide;
  */
 class LsmStoreOracleTest {
 
-    /** Phase 3: reopen and flush; compaction arrives in Phase 5. */
-    private static final EnumSet<Capability> CAPABILITIES = EnumSet.of(Capability.REOPEN, Capability.FLUSH);
+    /** Everything the store supports since Phase 5: reopen, flush and compact-all. */
+    private static final EnumSet<Capability> CAPABILITIES =
+            EnumSet.of(Capability.REOPEN, Capability.FLUSH, Capability.COMPACT_ALL);
 
     @Property
     void behavesLikeATreeMap(@ForAll("operations") List<Op> ops, @ForAll("configurations") Options options)
@@ -43,18 +45,29 @@ class LsmStoreOracleTest {
     }
 
     /**
-     * Every combination of Bloom filters on/off, block cache on/off and restart interval 1/16; each
-     * sequence draws one, so all eight are covered every build. fsync doesn't change what a live or
-     * cleanly reopened store returns, so it's off here for speed; durability has its own tests.
+     * Every combination of Bloom filters on/off, block cache on/off, restart interval 1/16 and two
+     * tree shapes: {@code forTesting()} sizes, and a "tiny tree" (2 KiB memtables and tables, a 4 KiB
+     * level 1 doubling per level, level-0 triggers 2/3/4) in which a sequence's few dozen KB spread
+     * over several levels and writes hit every kind of stall. Each sequence draws one configuration,
+     * so all sixteen are covered every build. fsync doesn't change what a live or cleanly reopened
+     * store returns, so both the log policy and the env skip it here, for speed; durability has its own tests.
      */
     @Provide
     Arbitrary<Options> configurations() {
         List<Options> all = new ArrayList<>();
-        for (int bloomBits : new int[] {0, 10}) {
-            for (long cacheBytes : new long[] {0, 64 * 1024}) {
-                for (int restartInterval : new int[] {1, 16}) {
-                    all.add(Options.forTesting().toBuilder().syncPolicy(SyncPolicy.NONE).bloomBitsPerKey(bloomBits)
-                            .blockCacheBytes(cacheBytes).blockRestartInterval(restartInterval).build());
+        for (boolean tinyTree : new boolean[] {false, true}) {
+            for (int bloomBits : new int[] {0, 10}) {
+                for (long cacheBytes : new long[] {0, 64 * 1024}) {
+                    for (int restartInterval : new int[] {1, 16}) {
+                        Options.Builder b = Options.forTesting().toBuilder().syncPolicy(SyncPolicy.NONE).env(NoSyncEnv.INSTANCE)
+                                .bloomBitsPerKey(bloomBits).blockCacheBytes(cacheBytes)
+                                .blockRestartInterval(restartInterval);
+                        if (tinyTree) {
+                            b.memtableSize(2 * 1024).targetFileSize(2 * 1024).level1MaxBytes(4 * 1024)
+                                    .levelMultiplier(2).l0CompactionTrigger(2).l0SlowdownTrigger(3).l0StopTrigger(4);
+                        }
+                        all.add(b.build());
+                    }
                 }
             }
         }

@@ -18,6 +18,7 @@ import java.util.List;
 public final class LevelIterator implements InternalIterator {
 
     private final List<TableHandle> tables;
+    private final boolean forCompaction;
     private int index;
     private InternalIterator current;
 
@@ -26,7 +27,16 @@ public final class LevelIterator implements InternalIterator {
      * overlap. The caller keeps the tables referenced (open) while the cursor is in use.
      */
     public LevelIterator(List<TableHandle> tables) {
+        this(tables, false);
+    }
+
+    /**
+     * Creates a cursor as above; with {@code forCompaction}, the tables are read with
+     * {@link io.github.surya_8143.lsmkv.sstable.TableReader#compactionIterator()}, bypassing the block cache.
+     */
+    public LevelIterator(List<TableHandle> tables, boolean forCompaction) {
         this.tables = List.copyOf(tables);
+        this.forCompaction = forCompaction;
         this.index = this.tables.size();
     }
 
@@ -113,7 +123,7 @@ public final class LevelIterator implements InternalIterator {
         }
         index = i;
         if (i < tables.size()) {
-            current = tables.get(i).reader().iterator();
+            current = forCompaction ? tables.get(i).reader().compactionIterator() : tables.get(i).reader().iterator();
         }
     }
 

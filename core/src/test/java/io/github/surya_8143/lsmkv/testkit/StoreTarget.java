@@ -38,8 +38,13 @@ public final class StoreTarget implements OracleModel.Target, Closeable {
     }
 
     @Override
-    public void compactAll() {
-        throw new UnsupportedOperationException("compaction arrives in Phase 5");
+    public void compactAll() throws IOException {
+        store.compactAllForTesting();
+    }
+
+    /** Returns the store currently open. */
+    public LsmStore lsmStore() {
+        return store;
     }
 
     @Override

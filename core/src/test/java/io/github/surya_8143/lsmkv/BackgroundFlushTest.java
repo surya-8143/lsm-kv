@@ -20,7 +20,9 @@ class BackgroundFlushTest {
     Path dir;
 
     private final TableGateEnv env = new TableGateEnv();
-    private final Options options = Options.forTesting().toBuilder().env(env).syncPolicy(SyncPolicy.NONE).build();
+    /** About flushes only: compaction never triggers (CompactionTest covers it, stalls included). */
+    private final Options options = Options.forTesting().toBuilder().env(env).syncPolicy(SyncPolicy.NONE)
+            .l0CompactionTrigger(1_000).l0SlowdownTrigger(1_000).l0StopTrigger(1_000).build();
 
     @AfterEach
     void openTheGate() {

@@ -21,7 +21,9 @@ class LsmStoreFlushTest {
     @TempDir
     Path dir;
 
-    private final Options options = Options.forTesting();
+    /** These tests are about flushes and level 0, so compaction never triggers; CompactionTest covers it. */
+    private final Options options = Options.forTesting().toBuilder()
+            .l0CompactionTrigger(1_000).l0SlowdownTrigger(1_000).l0StopTrigger(1_000).build();
 
     @Test
     void writesBeyondTheMemtableSizeAreFlushedAndStayReadable() throws IOException {

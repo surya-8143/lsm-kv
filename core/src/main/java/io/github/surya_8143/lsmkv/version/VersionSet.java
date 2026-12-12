@@ -4,8 +4,10 @@ import io.github.surya_8143.lsmkv.env.Env;
 import io.github.surya_8143.lsmkv.env.FileNames;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -87,6 +89,7 @@ public final class VersionSet {
     /**
      * Applies {@code edit}: builds the next version, persists it in the MANIFEST, then installs it and
      * marks removed tables obsolete (their files go when the last version holding them is released).
+     * A table the edit removes and adds back (a trivial move) is not obsolete.
      *
      * @throws IllegalStateException if the edit doesn't fit the current version, or (with paranoid
      *     checks) the result breaks an invariant
@@ -109,8 +112,12 @@ public final class VersionSet {
             next.unref();
             throw e;
         }
+        Set<Long> kept = new HashSet<>();
+        edit.added().forEach(a -> kept.add(a.file().number()));
         for (VersionEdit.DeletedFile d : edit.deleted()) {
-            current.handle(d.level(), d.number()).markObsolete();
+            if (!kept.contains(d.number())) {
+                current.handle(d.level(), d.number()).markObsolete();
+            }
         }
         Version previous = current;
         current = next;

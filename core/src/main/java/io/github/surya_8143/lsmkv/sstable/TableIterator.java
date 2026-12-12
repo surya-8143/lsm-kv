@@ -12,11 +12,13 @@ import java.io.IOException;
 public final class TableIterator implements InternalIterator {
 
     private final TableReader table;
+    private final boolean useCache;
     private int blockIndex;
     private BlockIterator block;
 
-    TableIterator(TableReader table) {
+    TableIterator(TableReader table, boolean useCache) {
         this.table = table;
+        this.useCache = useCache;
     }
 
     @Override
@@ -72,7 +74,7 @@ public final class TableIterator implements InternalIterator {
             return false;
         }
         blockIndex = index;
-        block = table.readBlock(index).iterator();
+        block = table.readBlock(index, useCache).iterator();
         return true;
     }
 
