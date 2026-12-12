@@ -49,7 +49,7 @@ Our `get` has the widest interval: fork 2 averaged 6.4 µs while forks 1 and 3 a
 - A skip list with p = 1/4 visits about (1/p)·log₄ n ≈ 40 nodes. Ours keeps the forward pointers in a separate `Node[]` object, so each hop loads node → pointer array → next node → key: roughly 3 misses per visit, which matches ~5 µs.
 - LevelDB avoids the extra indirection: a node's pointer tower is part of the node itself, and the node is allocated in an arena right after its key, so a hop usually touches adjacent memory. A Java object can't embed a variable-length array, so our layout costs one extra load per hop.
 
-**What it means for the store.** A real memtable is 4 MiB: about 30k entries of 100-byte values, which mostly fit in L2 and L3, so the gap measured at 1M keys (about 80 MB) overstates the in-store cost. Durable writes are also dominated by `fsync` (milliseconds), not microseconds of memtable work. The skip list is kept because it enables lock-free reads with a single writer (Phase 5), which a red-black tree does not. The before/after read-scaling benchmark in Phase 5 will measure that benefit.
+**What it means for the store.** A real memtable is 4 MiB: about 30k entries of 100-byte values, which mostly fit in L2 and L3, so the gap measured at 1M keys (about 80 MB) overstates the in-store cost. Durable writes are also dominated by `fsync` (milliseconds), not microseconds of memtable work. The skip list is kept because it enables lock-free reads with a single writer (Phase 5), which a red-black tree does not. [Memtable read scaling](#memtable-read-scaling-phase-54) measures that benefit.
 
 **Methodology note.** The first run used no GC between iterations, 2 forks and no pinning. The skip list's `put` iterations drifted from 2.3 µs to 4.7 µs within a fork (garbage from earlier fills piling up), and forks disagreed by up to 40%. Adding `-gc true`, pinning and a third fork removed the drift and cut the `put` error from ±24% to ±10% for the skip list and from ±12% to ±5% for `ConcurrentSkipListMap`; `TreeMap`'s stayed below ±10% (±6% → ±9%). The ranking of the three structures was the same in both runs.
 
@@ -175,3 +175,24 @@ Pinned to the performance cores, 2 forks, 3 × 1 s warm-up + 5 × 1 s measuremen
 | k = 64 | 308 ± 134 vs **208** ± 54 |
 
 The loser tree makes exactly log₂k comparisons per advance against about 1.9 × log₂k for the heap; this is counted deterministically in `LoserTreeTest`. It was faster at 5 of 6 values of k, so it is the default.
+
+## Memtable read scaling (Phase 5.4)
+
+`MemTableReadScalingBench`: 1, 4 or 8 reader threads `get` random keys from a 100,000-key memtable while one writer thread overwrites random keys, so the structure doesn't change during the run. Throughput in millions of operations per second (summed over a group's readers), 2 forks, 3 × 2 s warm-up + 5 × 2 s measurement, `-gc true`, ± 99.9% confidence interval. Not pinned: the 9 threads of the largest group don't fit on the 4 performance-core threads, so readers also run on efficiency cores.
+
+- **before**: the Phase 2–4 design, a `ReentrantReadWriteLock` around a skip list with plain `Node[]` pointers (measured on the commit before the change).
+- **after, locked**: the same lock around the new skip list with volatile pointers.
+- **after, lock-free**: no lock; readers follow volatile pointers while the writer publishes (Phase 5.4).
+
+| Readers | before: readers | before: writer | after, locked: readers | after, locked: writer | after, lock-free: readers | after, lock-free: writer |
+|---|---|---|---|---|---|---|
+| 1 | 0.013 ± 0.013 | 0.303 ± 0.162 | 0.009 ± 0.006 | 0.299 ± 0.130 | **0.613** ± 0.119 | **0.556** ± 0.104 |
+| 4 | 0.195 ± 0.081 | 0.230 ± 0.209 | 0.198 ± 0.038 | 0.331 ± 0.109 | **2.577** ± 0.204 | **0.554** ± 0.049 |
+| 8 | 1.089 ± 0.085 | 0.034 ± 0.010 | 1.101 ± 0.089 | 0.202 ± 0.025 | **4.904** ± 0.188 | **0.487** ± 0.042 |
+
+**Interpretation.**
+- Lock-free reads scale almost linearly: about 0.61–0.64 M lookups/s per reader at 1, 4 and 8 readers, so 8 readers do 8.0× the work of one. With the lock, 8 readers manage 1.1 M/s in total, 4.5× less.
+- The read-write lock doesn't just add overhead, it starves whichever side is outnumbered. `ReentrantReadWriteLock` is non-fair by default: with one reader, the writer keeps re-acquiring the lock and the reader gets 9–13 thousand lookups/s, 2% of its lock-free rate. With 8 readers, the writer drops as low as 34 thousand writes/s (the writer's numbers under the lock swing widely between runs: 0.034 and 0.202). Even uncontended, every read-lock acquisition is a CAS on the lock's shared state word, so the cache line holding it bounces between cores.
+- The writer gets faster too (0.49–0.56 M/s instead of 0.03–0.33), because it never waits for readers to drain.
+- The volatile pointers themselves cost nothing measurable under the lock: "before" and "after, locked" agree within the error for every reader count.
+- The volatile pointers live in an `AtomicReferenceArray`, which adds one load per hop (node → array object → its backing `Object[]`). Single-threaded it doesn't show: `SkipListBench` (1M keys, pinned) measured put 3,388 ± 494 ns and get 4,592 ± 936 ns, against 3,440 ± 334 and 5,149 ± 1,732 with plain `Node[]` pointers. The node, the wrapper and the array are allocated back to back, so the extra load usually hits a nearby cache line.

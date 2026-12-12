@@ -64,6 +64,30 @@ class MemTableIteratorTest {
     }
 
     @Test
+    void anEntryKeepsTheValueItHadWhenTheCursorArrived() {
+        MemTableIterator it = mem.iterator();
+        it.seek(utf8("b"));
+        mem.delete(utf8("b"));
+
+        assertThat(it.value()).as("a reader checks for a tombstone, then reads the bytes").isEqualTo(Value.put(utf8("1")));
+        assertThat(mem.get(utf8("b"))).isEqualTo(Value.TOMBSTONE);
+        it.seek(utf8("b"));
+        assertThat(it.value()).isEqualTo(Value.TOMBSTONE);
+    }
+
+    @Test
+    void readsTheLiveTableSoKeysInsertedAheadOfTheCursorAreVisited() {
+        MemTableIterator it = mem.iterator();
+        it.seek(utf8("b"));
+        mem.put(utf8("a"), utf8("behind"));
+        mem.put(utf8("c"), utf8("ahead"));
+        mem.put(utf8("f"), utf8("overwritten"));
+
+        it.next();
+        assertThat(drain(it)).containsExactly("c=PUT(\"ahead\")", "d=TOMBSTONE", "f=PUT(\"overwritten\")");
+    }
+
+    @Test
     void anEmptyMemtableHasNothingToVisit() {
         MemTableIterator it = new MemTable().iterator();
         it.seekToFirst();

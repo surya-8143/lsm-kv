@@ -14,7 +14,9 @@ import java.util.Objects;
  * three outcomes: a value, a tombstone ("deleted, stop looking"), or {@code null} ("unknown here,
  * check older data").
  *
- * <p>Arrays are stored without copying; callers hand over ownership. Not thread-safe.
+ * <p>Arrays are stored without copying; callers hand over ownership. One thread at a time may write
+ * ({@link #put}, {@link #delete}); any number may read ({@link #get}, iterators) concurrently,
+ * without a lock. See {@link SkipList} for why that is safe.
  */
 public final class MemTable {
 

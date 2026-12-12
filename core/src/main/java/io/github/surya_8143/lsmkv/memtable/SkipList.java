@@ -3,6 +3,7 @@ package io.github.surya_8143.lsmkv.memtable;
 import io.github.surya_8143.lsmkv.util.Bytes;
 import java.util.Objects;
 import java.util.SplittableRandom;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.random.RandomGenerator;
 
 /**
@@ -29,8 +30,33 @@ import java.util.random.RandomGenerator;
  *
  * <p>Keys are compared unsigned-lexicographically ({@link Bytes#compare}). Arrays are stored, not
  * copied: callers hand over ownership. There is no removal, because deleting a key in an LSM-tree
- * means writing a tombstone. This class is <strong>not thread-safe</strong>; until Phase 5 the store
- * guards it with a lock.
+ * means writing a tombstone.
+ *
+ * <h2>Concurrency: one writer, lock-free readers</h2>
+ *
+ * <p>{@link #put} must be called by one thread at a time, with a happens-before edge between
+ * successive writers (the store's commit leaders are ordered by the write queue's lock). Any number
+ * of threads may call {@link #get}, {@link #seekCeiling} and iterate at the same time as the writer,
+ * without taking a lock. The argument, in Java memory model terms:
+ * <ul>
+ *   <li><b>Publication.</b> A new node's key is final and its value and forward pointers are written
+ *       before the node is linked. Linking is a volatile write ({@code preds[i].next.set(i, node)})
+ *       and readers follow pointers with volatile reads, so a reader that reaches the node
+ *       <em>happens-after</em> its construction: it never sees a half-built node.</li>
+ *   <li><b>Bottom-up linking.</b> The node is linked on level 0 first, then upwards. A reader that
+ *       finds it on level {@code i} can therefore drop to level {@code i-1} from it, because it is
+ *       already linked there. A reader that misses it simply hasn't seen the insert yet: the insert
+ *       takes effect, for {@code get}, when the level-0 link is written.</li>
+ *   <li><b>Overwrites</b> are a volatile write of an immutable {@link Value}, so a reader sees the
+ *       old or the new value, never a mix.</li>
+ *   <li><b>Height.</b> {@code height} is volatile and raised before the taller node is linked. A
+ *       reader that sees the new height early finds {@code null} in the head's new levels and drops
+ *       down, which is harmless (LevelDB orders it the same way).</li>
+ *   <li><b>No removal</b>, so a reader never stands on a node that has been unlinked, and nodes need
+ *       no reclamation scheme: the garbage collector frees a memtable once nothing references it.</li>
+ * </ul>
+ * Readers may or may not see a concurrent insert or overwrite; whatever they see, each key appears
+ * once on level 0, in order.
  */
 public final class SkipList {
 
@@ -46,16 +72,20 @@ public final class SkipList {
     /** Estimated cost of one level of a node's tower, used by {@link #approximateBytes()}. */
     static final int BYTES_PER_LEVEL = 16;
 
-    /** A key, its current value and one forward pointer per level of the node's tower. */
+    /**
+     * A key, its current value and one forward pointer per level of the node's tower. The value and
+     * the pointers are volatile (an {@link AtomicReferenceArray} gives volatile semantics per
+     * element) so that readers can follow them without a lock.
+     */
     static final class Node {
         final byte[] key;
-        Value value;
-        final Node[] next;
+        volatile Value value;
+        final AtomicReferenceArray<Node> next;
 
         Node(byte[] key, Value value, int height) {
             this.key = key;
             this.value = value;
-            this.next = new Node[height];
+            this.next = new AtomicReferenceArray<>(height);
         }
 
         byte[] key() {
@@ -67,19 +97,20 @@ public final class SkipList {
         }
 
         int height() {
-            return next.length;
+            return next.length();
         }
 
         Node next(int level) {
-            return next[level];
+            return next.get(level);
         }
     }
 
     private final Node head = new Node(null, null, MAX_HEIGHT);
     private final RandomGenerator random;
-    private int height = 1;
-    private int size;
-    private long approximateBytes;
+    // Written only by the writer; volatile so readers on other threads see current values.
+    private volatile int height = 1;
+    private volatile int size;
+    private volatile long approximateBytes;
 
     /** Creates an empty list with randomly seeded node heights. */
     public SkipList() {
@@ -92,7 +123,8 @@ public final class SkipList {
     }
 
     /**
-     * Maps {@code key} to {@code value}, replacing any existing value for the key.
+     * Maps {@code key} to {@code value}, replacing any existing value for the key. One writer at a
+     * time (see the class documentation); readers may run concurrently.
      *
      * @return the previous value, or {@code null} if the key was absent
      */
@@ -103,22 +135,28 @@ public final class SkipList {
         Node found = findGreaterOrEqual(key, preds);
         if (found != null && Bytes.compare(found.key, key) == 0) {
             Value previous = found.value;
+            found.value = value; // one volatile write of an immutable value
             approximateBytes += value.bytes().length - previous.bytes().length;
-            found.value = value;
             return previous;
         }
 
         int nodeHeight = randomHeight();
-        if (nodeHeight > height) {
-            for (int level = height; level < nodeHeight; level++) {
+        int currentHeight = height;
+        if (nodeHeight > currentHeight) {
+            for (int level = currentHeight; level < nodeHeight; level++) {
                 preds[level] = head;
             }
             height = nodeHeight;
         }
+        // Build the node completely: no reader can reach it yet, so plain writes would do; the
+        // volatile links below publish them.
         Node node = new Node(key, value, nodeHeight);
         for (int level = 0; level < nodeHeight; level++) {
-            node.next[level] = preds[level].next[level];
-            preds[level].next[level] = node;
+            node.next.setPlain(level, preds[level].next(level));
+        }
+        // Link it bottom-up: once a reader sees it on a level, it is already on every level below.
+        for (int level = 0; level < nodeHeight; level++) {
+            preds[level].next.set(level, node);
         }
         size++;
         approximateBytes += (long) key.length + value.bytes().length
@@ -158,7 +196,7 @@ public final class SkipList {
 
     /** Returns the node with the smallest key, or {@code null} if the list is empty. */
     Node first() {
-        return head.next[0];
+        return head.next(0);
     }
 
     /** The sentinel head node, whose tower is full height. For tests. */
@@ -175,7 +213,7 @@ public final class SkipList {
         Node x = head;
         int level = height - 1;
         while (true) {
-            Node next = x.next[level];
+            Node next = x.next(level);
             if (next != null && Bytes.compare(next.key, key) < 0) {
                 x = next;
             } else {
@@ -202,7 +240,7 @@ public final class SkipList {
     int[] levelCounts() {
         int[] counts = new int[MAX_HEIGHT];
         for (int level = 0; level < MAX_HEIGHT; level++) {
-            for (Node n = head.next[level]; n != null; n = n.next[level]) {
+            for (Node n = head.next(level); n != null; n = n.next(level)) {
                 counts[level]++;
             }
         }
@@ -219,7 +257,7 @@ public final class SkipList {
     void checkInvariants() {
         int[] tallEnough = new int[MAX_HEIGHT];
         long bytes = 0;
-        for (Node n = head.next[0]; n != null; n = n.next[0]) {
+        for (Node n = head.next(0); n != null; n = n.next(0)) {
             for (int level = 0; level < n.height(); level++) {
                 tallEnough[level]++;
             }
@@ -228,13 +266,13 @@ public final class SkipList {
         }
 
         for (int level = 0; level < MAX_HEIGHT; level++) {
-            if (level >= height && head.next[level] != null) {
+            if (level >= height && head.next(level) != null) {
                 fail("level %d is above the list height %d but not empty", level, height);
             }
-            Node below = level > 0 ? head.next[level - 1] : null;
+            Node below = level > 0 ? head.next(level - 1) : null;
             byte[] previousKey = null;
             int count = 0;
-            for (Node n = head.next[level]; n != null; n = n.next[level]) {
+            for (Node n = head.next(level); n != null; n = n.next(level)) {
                 if (n.height() <= level) {
                     fail("node %s has height %d but is linked on level %d", Bytes.describe(n.key), n.height(), level);
                 }
@@ -243,7 +281,7 @@ public final class SkipList {
                 }
                 if (level > 0) {
                     while (below != null && below != n) {
-                        below = below.next[level - 1];
+                        below = below.next(level - 1);
                     }
                     if (below == null) {
                         fail("node %s on level %d is missing from level %d", Bytes.describe(n.key), level, level - 1);

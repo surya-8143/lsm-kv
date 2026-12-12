@@ -145,9 +145,9 @@ class SkipListTest {
         SkipList.Node a = list.seekCeiling(utf8("a"));
         SkipList.Node b = list.seekCeiling(utf8("b"));
         SkipList.Node c = list.seekCeiling(utf8("c"));
-        a.next[0] = c;
-        c.next[0] = b;
-        b.next[0] = null;
+        a.next.set(0, c);
+        c.next.set(0, b);
+        b.next.set(0, null);
         assertThatThrownBy(list::checkInvariants)
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("not strictly increasing");
     }
@@ -163,7 +163,7 @@ class SkipListTest {
         while (pred.next(0).height() < 2) {
             pred = pred.next(0);
         }
-        pred.next[0] = pred.next(0).next(0);
+        pred.next.set(0, pred.next(0).next(0));
         assertThatThrownBy(list::checkInvariants)
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("missing from level 0");
     }

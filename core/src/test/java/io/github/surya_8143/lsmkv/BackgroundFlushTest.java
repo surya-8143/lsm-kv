@@ -34,30 +34,41 @@ class BackgroundFlushTest {
         try (LsmStore store = LsmStore.open(dir, options)) {
             env.closeGate();
             AtomicInteger written = new AtomicInteger();
+            // The put that rotated: with SyncPolicy.NONE the log is synced only when it is rotated.
+            // Recorded by the writer itself; a warm writer fills a 4 KiB memtable faster than the test
+            // thread can notice the flush starting.
+            AtomicInteger firstIntoNewMemtable = new AtomicInteger(-1);
             AtomicReference<Throwable> writerFailure = new AtomicReference<>();
             Thread writer = Thread.ofPlatform().start(() -> {
                 try {
                     for (int i = 0; i < 300; i++) {
                         store.put(key(i), value(i));
                         written.incrementAndGet();
+                        if (store.stats().walSyncs() > 0) {
+                            firstIntoNewMemtable.compareAndSet(-1, i);
+                        }
                     }
                 } catch (Throwable t) {
                     writerFailure.set(t);
                 }
             });
 
-            waitFor(() -> env.waitingAtGate() == 1);
-            int atFirstRotation = written.get();
-            // The only writer is always the leader, so WAITING means it is stalled on the flush.
-            waitFor(() -> writer.getState() == Thread.State.WAITING);
-            int whileStalled = written.get();
-            assertThat(whileStalled).as("writes continued into the new memtable").isGreaterThan(atFirstRotation);
-            assertThat(whileStalled).isLessThan(300);
-            assertThat(store.get(key(0))).as("the memtable being flushed is still readable").isEqualTo(value(0));
-            assertThat(store.stats().getsFromImmutable()).isEqualTo(1);
-            assertThat(store.versionForTesting().files(0)).as("nothing installed yet").isEmpty();
-
-            env.openGate();
+            try {
+                waitFor(() -> env.waitingAtGate() == 1);
+                // The only writer is always the leader, and the flush is parked at the gate holding no
+                // lock, so WAITING means the writer is stalled on the flush.
+                waitFor(() -> writer.getState() == Thread.State.WAITING);
+                int whileStalled = written.get();
+                assertThat(firstIntoNewMemtable.get()).as("rotated").isNotNegative();
+                assertThat(whileStalled).as("writes continued into the new memtable")
+                        .isGreaterThan(firstIntoNewMemtable.get() + 1);
+                assertThat(whileStalled).isLessThan(300);
+                assertThat(store.get(key(0))).as("the memtable being flushed is still readable").isEqualTo(value(0));
+                assertThat(store.stats().getsFromImmutable()).isEqualTo(1);
+                assertThat(store.versionForTesting().files(0)).as("nothing installed yet").isEmpty();
+            } finally {
+                env.openGate();
+            }
             writer.join(30_000);
             assertThat(writerFailure.get()).isNull();
             assertThat(written.get()).isEqualTo(300);

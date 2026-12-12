@@ -6,13 +6,17 @@ import io.github.surya_8143.lsmkv.iterator.InternalIterator;
  * A cursor over a {@link MemTable}'s entries in key order, tombstones included. It walks level 0
  * of the skip list; {@link #seek} uses the upper levels to jump close to the target first.
  *
- * <p>It reads the live skip list, so the store must stop writes to the table while the cursor is in
- * use (Phases 1-4 do this with a lock).
+ * <p>It reads the live skip list without a lock, while the writer keeps inserting (see
+ * {@link SkipList}): keys inserted ahead of the cursor are visited, keys inserted behind it are not.
+ * The value is read once, when the cursor arrives at an entry, so {@link #value()} can't change
+ * between two calls. Otherwise a reader that checked for a tombstone and then read the bytes could
+ * be handed a concurrent delete's empty bytes as a live value.
  */
 public final class MemTableIterator implements InternalIterator {
 
     private final SkipList table;
     private SkipList.Node current;
+    private Value value;
 
     MemTableIterator(SkipList table) {
         this.table = table;
@@ -25,18 +29,18 @@ public final class MemTableIterator implements InternalIterator {
 
     @Override
     public void seekToFirst() {
-        current = table.first();
+        moveTo(table.first());
     }
 
     @Override
     public void seek(byte[] target) {
-        current = table.seekCeiling(target);
+        moveTo(table.seekCeiling(target));
     }
 
     @Override
     public void next() {
         checkValid();
-        current = current.next(0);
+        moveTo(current.next(0));
     }
 
     @Override
@@ -48,12 +52,17 @@ public final class MemTableIterator implements InternalIterator {
     @Override
     public Value value() {
         checkValid();
-        return current.value();
+        return value;
     }
 
     /** Nothing to release: the cursor only references memory. */
     @Override
     public void close() {}
+
+    private void moveTo(SkipList.Node node) {
+        current = node;
+        value = node == null ? null : node.value();
+    }
 
     private void checkValid() {
         if (current == null) {

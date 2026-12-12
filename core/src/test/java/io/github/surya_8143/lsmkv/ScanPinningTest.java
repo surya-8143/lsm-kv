@@ -19,6 +19,10 @@ class ScanPinningTest {
 
     private final Options options = Options.forTesting();
 
+    /**
+     * The tables and frozen memtables a scan starts from stay as they were. (The active memtable is
+     * read live, see the next test, so this one freezes it before changing anything.)
+     */
     @Test
     void aScanSeesTheStoreAsOfTheCallEvenAcrossFlushes() throws IOException {
         try (LsmStore store = LsmStore.open(dir, options)) {
@@ -31,6 +35,7 @@ class ScanPinningTest {
             }
 
             try (KvIterator scan = store.scan(null, null)) {
+                store.flushForTesting();
                 store.delete(key(0));
                 store.put(key(5), utf8("changed"));
                 for (int i = 20; i < 30; i++) {
@@ -50,6 +55,48 @@ class ScanPinningTest {
             }
             assertThat(store.get(key(0))).isNull();
             assertThat(store.get(key(5))).isEqualTo(utf8("changed"));
+        }
+    }
+
+    /**
+     * Scans are weakly consistent: the active memtable is read live, without a lock or a copy. Writes
+     * that finished before the scan started are all there, keys come in order and at most once, and a
+     * key written meanwhile shows either its old or its new value (or, if new, may be missing).
+     */
+    @Test
+    void writesMadeDuringAScanMayOrMayNotBeSeen() throws IOException {
+        try (LsmStore store = LsmStore.open(dir, options)) {
+            for (int i = 0; i < 20; i += 2) {
+                store.put(key(i), utf8("before"));
+            }
+            List<String> seen = new ArrayList<>();
+            try (KvIterator scan = store.scan(null, null)) {
+                KvEntry first = scan.next();
+                seen.add(Bytes.string(first.key()) + "=" + Bytes.string(first.value()));
+                for (int i = 1; i < 20; i += 2) {
+                    store.put(key(i), utf8("during"));
+                }
+                store.delete(key(10));
+                store.put(key(12), utf8("changed"));
+                scan.forEachRemaining(e -> seen.add(Bytes.string(e.key()) + "=" + Bytes.string(e.value())));
+            }
+
+            assertThat(seen).isSorted().doesNotHaveDuplicates();
+            List<String> keys = seen.stream().map(s -> s.substring(0, s.indexOf('='))).toList();
+            assertThat(keys).doesNotHaveDuplicates();
+            for (int i = 0; i < 20; i++) {
+                String k = Bytes.string(key(i));
+                List<String> forKey = seen.stream().filter(s -> s.startsWith(k + "=")).toList();
+                if (i == 10) {
+                    assertThat(forKey).isSubsetOf(List.of(k + "=before"));
+                } else if (i == 12) {
+                    assertThat(forKey).hasSize(1).isSubsetOf(List.of(k + "=before", k + "=changed"));
+                } else if (i % 2 == 0) {
+                    assertThat(forKey).containsExactly(k + "=before");
+                } else {
+                    assertThat(forKey).isSubsetOf(List.of(k + "=during"));
+                }
+            }
         }
     }
 

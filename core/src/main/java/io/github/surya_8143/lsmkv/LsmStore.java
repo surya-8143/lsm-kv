@@ -14,7 +14,6 @@ import io.github.surya_8143.lsmkv.iterator.InternalIterator;
 import io.github.surya_8143.lsmkv.iterator.LevelIterator;
 import io.github.surya_8143.lsmkv.iterator.MergingIterator;
 import io.github.surya_8143.lsmkv.iterator.RangeIterator;
-import io.github.surya_8143.lsmkv.iterator.SortedArrayIterator;
 import io.github.surya_8143.lsmkv.memtable.MemTable;
 import io.github.surya_8143.lsmkv.memtable.MemTableIterator;
 import io.github.surya_8143.lsmkv.memtable.Value;
@@ -49,7 +48,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * The LSM-tree key-value store.
@@ -69,12 +67,13 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * until the read finishes.
  *
  * <p><strong>Concurrency.</strong> Writes go through a {@link WriteQueue} (group commit), so the log
- * and the memtable have one writer at a time. A read-write lock guards the active memtable (readers
- * share it, the commit leader takes it to apply a group or swap memtables); immutable memtables and
- * tables are read without it. The store {@code mutex} guards the hand-over between the leader and
- * the background thread (the immutable memtable, shutdown); neither readers nor the log path take
- * it. Lock order: write queue, then the log lock (only to record a failure), then {@code mutex},
- * then the memtable lock or {@code svLock}.
+ * and the memtable have one writer at a time. Readers take no lock on the memtable: the skip list is
+ * safe for one writer and any number of concurrent readers (see
+ * {@link io.github.surya_8143.lsmkv.memtable.SkipList}). They only take
+ * {@code svLock}, briefly, to pin the super version. The store {@code mutex} guards the hand-over
+ * between the leader and the background thread (the immutable memtable, shutdown); neither readers
+ * nor the log path take it. Lock order: write queue, then the log lock (only to record a failure),
+ * then {@code mutex}, then {@code svLock}.
  *
  * <p><strong>Errors.</strong> The first failure to write the log, a table or the MANIFEST, in the
  * foreground or the background, is kept as {@code bgError}: later writes fail fast, reads keep
@@ -91,7 +90,7 @@ public final class LsmStore implements KvStore {
     private final DirLock dirLock;
     private final VersionSet versions;
     private final TableCache tableCache;
-    private final ReentrantReadWriteLock memLock = new ReentrantReadWriteLock();
+    /** The active memtable. Replaced only by the writer (commit leader or exclusive action) with {@code mutex} held. */
     private MemTable mem = new MemTable();
     private final Object svLock = new Object();
     private SuperVersion superVersion;
@@ -371,13 +370,7 @@ public final class LsmStore implements KvStore {
         stats.recordGet();
         SuperVersion sv = acquireSuperVersion();
         try {
-            Value value;
-            memLock.readLock().lock();
-            try {
-                value = sv.mem().get(key);
-            } finally {
-                memLock.readLock().unlock();
-            }
+            Value value = sv.mem().get(key);
             if (value != null) {
                 stats.recordGetFromMemtable();
                 return valueOf(value);
@@ -445,11 +438,14 @@ public final class LsmStore implements KvStore {
     /**
      * {@inheritDoc}
      *
-     * <p>The iterator sees the store as of this call. It pins the current super version, so the
-     * tables it reads stay open, and on disk, until it is closed, even if a flush or compaction
-     * replaces them; it reads them lazily. The active memtable's part of the range is copied while
-     * holding the memtable lock (writers may change the memtable meanwhile; Phase 5.4 removes the
-     * copy). Close iterators before closing the store: an open one keeps its tables open.
+     * <p>Scans are <em>weakly consistent</em>. The iterator pins the current super version, so the
+     * immutable memtable and the tables it reads stay as they were, open and on disk, until it is
+     * closed, even if a flush or compaction replaces them; it reads them lazily. The active memtable
+     * is read live, without a lock or a copy. So every write that finished before this call is seen,
+     * keys come in order and at most once, and a key written during the scan shows either what it had
+     * when the scan started (possibly nothing) or a newer value. Snapshot isolation would need
+     * sequence numbers (future work). Close iterators before closing the store: an open one keeps its
+     * tables open.
      */
     @Override
     public KvIterator scan(byte[] startInclusive, byte[] endExclusive) throws IOException {
@@ -457,12 +453,7 @@ public final class LsmStore implements KvStore {
         SuperVersion sv = acquireSuperVersion();
         try {
             List<InternalIterator> sources = new ArrayList<>();
-            memLock.readLock().lock();
-            try {
-                sources.add(SortedArrayIterator.copyOf(sv.mem().iterator(), startInclusive, endExclusive));
-            } finally {
-                memLock.readLock().unlock();
-            }
+            sources.add(sv.mem().iterator());
             if (sv.imm() != null) {
                 sources.add(sv.imm().iterator());
             }
@@ -764,12 +755,8 @@ public final class LsmStore implements KvStore {
                 walLock.unlock();
             }
 
-            memLock.writeLock().lock();
-            try {
-                applyTo(mem, group);
-            } finally {
-                memLock.writeLock().unlock();
-            }
+            // Readers may be in the memtable meanwhile; the skip list allows one writer alongside them.
+            applyTo(mem, group);
         }
     }
 
@@ -816,13 +803,8 @@ public final class LsmStore implements KvStore {
      * and installs a super version with a fresh memtable. Called with {@code mutex} held.
      */
     private MemTable freezeMemtable(long logNumberAfter) {
-        memLock.writeLock().lock();
-        try {
-            imm = mem;
-            mem = new MemTable();
-        } finally {
-            memLock.writeLock().unlock();
-        }
+        imm = mem;
+        mem = new MemTable();
         immLogNumber = logNumberAfter;
         installSuperVersion();
         return imm;
