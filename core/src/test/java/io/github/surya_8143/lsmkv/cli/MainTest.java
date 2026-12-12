@@ -12,6 +12,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -52,6 +53,55 @@ class MainTest {
         }
         assertThat(run("dump-manifest", dir.toString())).isZero();
         assertThat(stdout()).contains("format 1").contains("L0: 1 file").contains("[\"a\" .. \"z\"]");
+    }
+
+    @Test
+    void statsPrintsLevelsSizesKeyRangesAndSpaceAmplification() throws IOException {
+        fillWithTwoCopiesOfEveryKey();
+
+        assertThat(run("stats", dir.toString())).isZero();
+        String text = stdout();
+        assertThat(text).contains("L0")
+                .contains("2 files")
+                .contains("\"key000\" .. \"key099\"")
+                .contains("Live data (merge of every table): 100 keys")
+                .contains("Space amplification: ");
+        String amp = text.substring(text.indexOf("Space amplification: ") + "Space amplification: ".length()).trim();
+        assertThat(Double.parseDouble(amp.substring(0, amp.indexOf(' ')))).as("two copies, plus block, index and filter overhead").isBetween(1.8, 2.8);
+    }
+
+    @Test
+    void statsLeavesTheStoreUntouched() throws IOException {
+        fillWithTwoCopiesOfEveryKey();
+        String before = listing();
+        assertThat(run("stats", dir.toString())).isZero();
+        assertThat(listing()).isEqualTo(before);
+    }
+
+    private void fillWithTwoCopiesOfEveryKey() throws IOException {
+        // One flush per round (the 4 KiB test memtable would rotate several times), no compaction.
+        Options options = Options.forTesting().toBuilder().memtableSize(64 * 1024)
+                .l0CompactionTrigger(1_000).l0SlowdownTrigger(1_000).l0StopTrigger(1_000).build();
+        try (LsmStore store = LsmStore.open(dir, options)) {
+            for (int round = 0; round < 2; round++) {
+                for (int i = 0; i < 100; i++) {
+                    store.put(utf8("key%03d".formatted(i)), utf8(("round" + round).repeat(10)));
+                }
+                store.flushForTesting();
+            }
+        }
+    }
+
+    /** Every file with its size and modification time. */
+    private String listing() throws IOException {
+        StringBuilder sb = new StringBuilder();
+        try (var files = Files.list(dir)) {
+            for (Path p : files.sorted().toList()) {
+                sb.append(p.getFileName()).append(' ').append(Files.size(p)).append(' ')
+                        .append(Files.getLastModifiedTime(p)).append('\n');
+            }
+        }
+        return sb.toString();
     }
 
     @Test

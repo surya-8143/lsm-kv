@@ -3,6 +3,7 @@ package io.github.surya_8143.lsmkv.bench;
 import io.github.surya_8143.lsmkv.KvIterator;
 import io.github.surya_8143.lsmkv.LsmStore;
 import io.github.surya_8143.lsmkv.Options;
+import io.github.surya_8143.lsmkv.SpaceUsage;
 import io.github.surya_8143.lsmkv.Stats;
 import io.github.surya_8143.lsmkv.wal.SyncPolicy;
 import java.io.IOException;
@@ -62,7 +63,8 @@ public final class DbBench {
 
     private static final String CSV_HEADER = "timestamp,store,workload,sync,threads,num,value_size,bloom_bits,cache_mb,"
             + "block_size,restart_interval,seconds,ops_per_sec,p50_us,p99_us,p999_us,max_us,wal_records,wal_syncs,"
-            + "writes_per_sync,block_reads_per_op,cache_hit_pct,bloom_negatives_per_op,table_bytes";
+            + "writes_per_sync,block_reads_per_op,cache_hit_pct,bloom_negatives_per_op,table_bytes,write_amp,write_amp_no_wal,"
+            + "space_amp";
 
     /**
      * One benchmark configuration.
@@ -105,8 +107,25 @@ public final class DbBench {
      * @param latencyNanos merged per-operation latencies
      * @param stats the store's counters during the measured phase
      * @param tableBytes total size of the table files after the run
+     * @param space the tables' space usage after the run (a full merge, outside the timed phase)
      */
-    record Result(Config config, double seconds, Histogram latencyNanos, Map<String, Long> stats, long tableBytes) {
+    record Result(Config config, double seconds, Histogram latencyNanos, Map<String, Long> stats, long tableBytes,
+                  SpaceUsage space) {
+
+        /**
+         * Bytes written to disk during the measured phase (log if {@code withWal}, flushed tables,
+         * compaction outputs) per user byte; {@code NaN} for read workloads.
+         */
+        double writeAmplification(boolean withWal) {
+            long user = stats.getOrDefault("user_bytes", 0L);
+            long written = stats.getOrDefault("flush_bytes", 0L) + (withWal ? stats.getOrDefault("wal_bytes", 0L) : 0L);
+            for (Map.Entry<String, Long> e : stats.entrySet()) {
+                if (e.getKey().startsWith("compaction_written_bytes_l")) {
+                    written += e.getValue();
+                }
+            }
+            return user == 0 ? Double.NaN : (double) written / user;
+        }
 
         double opsPerSecond() {
             return config.ops() / seconds;
@@ -194,7 +213,8 @@ public final class DbBench {
         try (LsmStore store = LsmStore.open(dir, config.options(syncPolicy(config.sync())))) {
             Map<String, Long> before = store.stats().snapshot();
             Measured m = measure(store, config.threads(), config.num(), fillOperation(config.valueSize()));
-            return new Result(config, m.seconds, m.latency, delta(before, store.stats().snapshot()), tableBytes(dir));
+            Map<String, Long> stats = delta(before, store.stats().snapshot());
+            return new Result(config, m.seconds, m.latency, stats, tableBytes(dir), store.spaceUsage());
         }
     }
 
@@ -208,7 +228,8 @@ public final class DbBench {
             measure(store, config.threads(), Math.max(config.threads(), config.reads() / 10), op);
             Map<String, Long> before = store.stats().snapshot();
             Measured m = measure(store, config.threads(), config.reads(), op);
-            return new Result(config, m.seconds, m.latency, delta(before, store.stats().snapshot()), tableBytes(dir));
+            Map<String, Long> stats = delta(before, store.stats().snapshot());
+            return new Result(config, m.seconds, m.latency, stats, tableBytes(dir), store.spaceUsage());
         }
     }
 
@@ -338,12 +359,18 @@ public final class DbBench {
         String io = c.isRead()
                 ? "  %.2f block reads/op, cache hit %.1f%%, %.2f bloom negatives/op".formatted(
                         r.perOp("block_reads"), r.cacheHitPercent(), r.perOp("bloom_negatives"))
-                : "  (%s writes/fsync)".formatted(r.stats().getOrDefault("wal_syncs", 0L) == 0 ? "no"
-                        : "%.1f".formatted((double) c.num() / r.stats().get("wal_syncs")));
+                : ("  (%s writes/fsync)  write amp %.2f (%.2f without the log)  stalls %.2f s: %d slowdowns,"
+                        + " %d memtable, %d level-0").formatted(
+                        r.stats().getOrDefault("wal_syncs", 0L) == 0 ? "no"
+                                : "%.1f".formatted((double) c.num() / r.stats().get("wal_syncs")),
+                        r.writeAmplification(true), r.writeAmplification(false),
+                        r.stats().getOrDefault("stall_micros", 0L) / 1e6, r.stats().getOrDefault("slowdown_stalls", 0L),
+                        r.stats().getOrDefault("memtable_stalls", 0L), r.stats().getOrDefault("level0_stalls", 0L));
         return ("%-11s sync=%-5s threads=%-2d num=%d bloom=%d cache=%dMB block=%d restart=%d : %,10.0f ops/s"
-                + "  p50 %7.1f us  p99 %7.1f us  p99.9 %8.1f us%s  tables %,d B").formatted(
+                + "  p50 %7.1f us  p99 %7.1f us  p99.9 %8.1f us%s  tables %,d B, space amp %.2f").formatted(
                 c.workload(), c.sync(), c.threads(), c.num(), c.bloomBits(), c.cacheMb(), c.blockSize(),
-                c.restartInterval(), r.opsPerSecond(), r.micros(50), r.micros(99), r.micros(99.9), io, r.tableBytes());
+                c.restartInterval(), r.opsPerSecond(), r.micros(50), r.micros(99), r.micros(99.9), io, r.tableBytes(),
+                r.space().amplification());
     }
 
     private static void appendCsv(Path out, Result r) throws IOException {
@@ -367,7 +394,10 @@ public final class DbBench {
                 c.isRead() ? "%.3f".formatted(r.perOp("block_reads")) : "",
                 c.isRead() && !Double.isNaN(r.cacheHitPercent()) ? "%.1f".formatted(r.cacheHitPercent()) : "",
                 c.isRead() ? "%.3f".formatted(r.perOp("bloom_negatives")) : "",
-                Long.toString(r.tableBytes())));
+                Long.toString(r.tableBytes()),
+                c.isRead() ? "" : "%.3f".formatted(r.writeAmplification(true)),
+                c.isRead() ? "" : "%.3f".formatted(r.writeAmplification(false)),
+                "%.3f".formatted(r.space().amplification())));
         csv.append('\n');
         Files.writeString(out, csv, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
     }

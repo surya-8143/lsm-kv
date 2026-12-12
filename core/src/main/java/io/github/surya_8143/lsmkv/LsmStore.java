@@ -326,38 +326,44 @@ public final class LsmStore implements KvStore {
     public void write(WriteBatch batch, WriteOptions writeOptions) throws IOException {
         Objects.requireNonNull(batch, "batch");
         Objects.requireNonNull(writeOptions, "writeOptions");
-        int[] counts = validate(batch);
+        long[] counts = validate(batch);
         ensureOpen();
         throwIfFailed();
         writeQueue.write(batch, writeOptions.sync() || options.syncPolicy().syncsEveryWrite());
-        for (int i = 0; i < counts[0]; i++) {
+        for (long i = 0; i < counts[0]; i++) {
             stats.recordPut();
         }
-        for (int i = 0; i < counts[1]; i++) {
+        for (long i = 0; i < counts[1]; i++) {
             stats.recordDelete();
         }
+        stats.recordUserBytes(counts[2]);
         stats.recordWriteBatch();
     }
 
-    /** Validates every operation before anything is written; returns {puts, deletes}. */
-    private int[] validate(WriteBatch batch) {
+    /**
+     * Validates every operation before anything is written; returns {puts, deletes, user bytes}
+     * (keys and values of puts, keys of deletes).
+     */
+    private long[] validate(WriteBatch batch) {
         if (batch.approximateSize() > FramedRecord.MAX_PAYLOAD_BYTES) {
             throw new IllegalArgumentException("write batch is %d bytes; the limit is %d"
                     .formatted(batch.approximateSize(), FramedRecord.MAX_PAYLOAD_BYTES));
         }
-        int[] counts = new int[2];
+        long[] counts = new long[3];
         batch.forEach(new WriteBatch.Handler() {
             @Override
             public void put(byte[] key, byte[] value) {
                 validateKey(key);
                 validateValue(value);
                 counts[0]++;
+                counts[2] += key.length + value.length;
             }
 
             @Override
             public void delete(byte[] key) {
                 validateKey(key);
                 counts[1]++;
+                counts[2] += key.length;
             }
         });
         return counts;
@@ -509,6 +515,21 @@ public final class LsmStore implements KvStore {
     @Override
     public Stats stats() {
         return stats;
+    }
+
+    /**
+     * Measures the tables' space amplification with a full merge of the current version (see
+     * {@link SpaceUsage}). Writes still in a memtable are not counted; flush first for a complete
+     * figure. Costs a read of every table, bypassing the block cache.
+     */
+    public SpaceUsage spaceUsage() throws IOException {
+        ensureOpen();
+        Version version = versions.acquireCurrent();
+        try {
+            return SpaceUsage.measure(version);
+        } finally {
+            version.unref();
+        }
     }
 
     /**

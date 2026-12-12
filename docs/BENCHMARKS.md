@@ -195,4 +195,30 @@ The loser tree makes exactly log₂k comparisons per advance against about 1.9 �
 - The read-write lock doesn't just add overhead, it starves whichever side is outnumbered. `ReentrantReadWriteLock` is non-fair by default: with one reader, the writer keeps re-acquiring the lock and the reader gets 9–13 thousand lookups/s, 2% of its lock-free rate. With 8 readers, the writer drops as low as 34 thousand writes/s (the writer's numbers under the lock swing widely between runs: 0.034 and 0.202). Even uncontended, every read-lock acquisition is a CAS on the lock's shared state word, so the cache line holding it bounces between cores.
 - The writer gets faster too (0.49–0.56 M/s instead of 0.03–0.33), because it never waits for readers to drain.
 - The volatile pointers themselves cost nothing measurable under the lock: "before" and "after, locked" agree within the error for every reader count.
+- Later in the same session the laptop turned out to be running on battery with other applications busy (see the next section), so the absolute rates may be low. The comparison holds because all variants ran within the same hour and the locked control reproduced across the two runs.
 - The volatile pointers live in an `AtomicReferenceArray`, which adds one load per hop (node → array object → its backing `Object[]`). Single-threaded it doesn't show: `SkipListBench` (1M keys, pinned) measured put 3,388 ± 494 ns and get 4,592 ± 936 ns, against 3,440 ± 334 and 5,149 ± 1,732 with plain `Node[]` pointers. The node, the wrapper and the array are allocated back to back, so the extra load usually hits a nearby cache line.
+
+## Write and space amplification (Phase 5.5)
+
+`DbBench fillrandom`, 1M random 16-byte keys with 100-byte values (116 MB of user data), `--sync none`, default options (4 MiB memtable, leveled compaction with a 10 MiB L1 and 10× per level). Write amplification counts the bytes written during the measured fill; space amplification is a full merge of the tables right after it.
+
+| Run | Write amp | Without the log | Space amp | Table bytes |
+|---|---|---|---|---|
+| 1 | 6.31 | 5.19 | 1.04 | 124.7 MB |
+| 2 | 6.40 | 5.27 | 1.04 | 127.7 MB |
+
+**Interpretation.**
+- The log costs 1.1 bytes per user byte (framing and varint lengths), and the flushed level-0 tables another 1.0. The remaining ~4.2 is compaction: each byte is rewritten once per level it passes through, and merging into a level 10× larger rewrites the overlapping part of that level with it.
+- Space amplification is 1.04 because random keys are never overwritten: nothing is shadowed, and what's left is per-table overhead (index, Bloom filter at 10 bits per key) partly offset by prefix compression. A workload that overwrites keys or deletes them would sit higher until compaction catches up (`AmplificationTest` shows 3 copies → 3× and back to 1×).
+- `Main stats <dir>` and `LsmStore.spaceUsage()` compute the same figure, and DbBench now writes `write_amp`, `write_amp_no_wal` and `space_amp` to its CSV.
+
+**Throughput was not comparable this session.** These fills ran at 44–50k ops/s, against 284k for the same `--sync none` fill in Phase 3. Fills with compaction disabled ran at 57–62k, and the stall counters stayed at zero, so compaction is not the cause. A bisect, building each commit in a scratch worktree and running an identical 1M-key fill in the same session, found no regression:
+
+| Commit | ops/s (warm runs) |
+|---|---|
+| `v0.1` (end of Phase 3) | 61,804 / 61,547 |
+| `3dc30a8` (end of Phase 4) | 69,195 / 68,737 |
+| `7eb3962` (scan pinning) | 67,071 / 72,599 |
+| `1a253dc` (background flush) | 77,868 / 78,009 |
+
+Phase 3's own code ran at a fifth of its recorded speed: the laptop was on battery (`Win32_Battery` status "discharging") with 71% CPU load from other applications. Throughput comparisons wait for Phase 6, which reruns everything on AC power with medians of three runs.

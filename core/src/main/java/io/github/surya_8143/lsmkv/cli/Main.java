@@ -1,5 +1,7 @@
 package io.github.surya_8143.lsmkv.cli;
 
+import io.github.surya_8143.lsmkv.SpaceUsage;
+import io.github.surya_8143.lsmkv.Stats;
 import io.github.surya_8143.lsmkv.env.FileNames;
 import io.github.surya_8143.lsmkv.env.NioEnv;
 import io.github.surya_8143.lsmkv.memtable.Value;
@@ -11,6 +13,9 @@ import io.github.surya_8143.lsmkv.util.Bytes;
 import io.github.surya_8143.lsmkv.version.FileMeta;
 import io.github.surya_8143.lsmkv.version.Manifest;
 import io.github.surya_8143.lsmkv.version.ManifestState;
+import io.github.surya_8143.lsmkv.version.TableCache;
+import io.github.surya_8143.lsmkv.version.Version;
+import io.github.surya_8143.lsmkv.version.VersionEdit;
 import io.github.surya_8143.lsmkv.version.VersionEdit.LeveledFile;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -18,6 +23,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Command-line entry point ({@code java -jar lsm-kv-core.jar <command> ...}).
@@ -25,7 +31,11 @@ import java.util.List;
  * <pre>
  *   dump-sst &lt;file&gt;        footer, index, every entry and summary stats of one table
  *   dump-manifest &lt;dir&gt;    the store's live tables per level, from its MANIFEST
+ *   stats &lt;dir&gt;            files, bytes and key range per level, logs, and space amplification
  * </pre>
+ *
+ * Every command only reads: {@code stats} opens the tables the MANIFEST lists without opening the
+ * store, so it replays no log, writes no MANIFEST, takes no lock and starts no compaction.
  *
  * Keys and values print as quoted text when they are printable ASCII and as hex otherwise; long
  * values are cut at 32 bytes. Exit codes: 0 success, 1 error, 2 bad usage.
@@ -53,6 +63,7 @@ public final class Main {
             switch (args[0]) {
                 case "dump-sst" -> dumpTable(Path.of(args[1]), out);
                 case "dump-manifest" -> dumpManifest(Path.of(args[1]), out);
+                case "stats" -> printStats(Path.of(args[1]), out);
                 default -> {
                     return usage(err);
                 }
@@ -65,7 +76,7 @@ public final class Main {
     }
 
     private static int usage(PrintStream err) {
-        err.println("usage: lsm-kv dump-sst <file> | dump-manifest <dir>");
+        err.println("usage: lsm-kv dump-sst <file> | dump-manifest <dir> | stats <dir>");
         return 2;
     }
 
@@ -140,6 +151,59 @@ public final class Main {
                 out.printf("  #%d [%s .. %s] %d entries, %,d bytes%n",
                         f.number(), Bytes.describe(f.smallest()), Bytes.describe(f.largest()), f.entries(), f.size());
             }
+        }
+    }
+
+    private static void printStats(Path dir, PrintStream out) throws IOException {
+        ManifestState state = Manifest.read(NioEnv.INSTANCE, dir)
+                .orElseThrow(() -> new IOException("no MANIFEST in " + dir));
+        VersionEdit edit = new VersionEdit();
+        state.files().forEach(f -> edit.addFile(f.level(), f.file()));
+        Version empty = Version.empty(state.levels());
+        Version version;
+        try {
+            version = empty.apply(edit, new TableCache(NioEnv.INSTANCE, dir, new Stats(), null));
+        } finally {
+            empty.unref();
+        }
+        try {
+            out.printf("Store in %s%n", dir);
+            out.printf("MANIFEST: next file %d, log number %d, %d levels%n",
+                    state.nextFileNumber(), state.logNumber(), state.levels());
+            for (int level = 0; level < version.numLevels(); level++) {
+                List<FileMeta> files = version.files(level);
+                if (files.isEmpty()) {
+                    continue;
+                }
+                byte[] smallest = files.getFirst().smallest();
+                byte[] largest = files.getFirst().largest();
+                for (FileMeta f : files) {
+                    smallest = Bytes.compare(f.smallest(), smallest) < 0 ? f.smallest() : smallest;
+                    largest = Bytes.compare(f.largest(), largest) > 0 ? f.largest() : largest;
+                }
+                out.printf("L%d: %d file%s, %,d bytes, keys [%s .. %s]%n", level, files.size(),
+                        files.size() == 1 ? "" : "s", version.levelBytes(level), Bytes.describe(smallest),
+                        Bytes.describe(largest));
+            }
+            int tables = version.totalFiles();
+            SpaceUsage usage = SpaceUsage.measure(version);
+            out.printf("Tables: %d file%s, %,d bytes%n", tables, tables == 1 ? "" : "s", usage.tableBytes());
+
+            int logs = 0;
+            long logBytes = 0;
+            for (Path p : NioEnv.INSTANCE.list(dir)) {
+                var parsed = FileNames.parse(p.getFileName().toString());
+                if (parsed.isPresent() && parsed.get().type() == FileNames.FileType.LOG) {
+                    logs++;
+                    logBytes += NioEnv.INSTANCE.size(p);
+                }
+            }
+            out.printf("Logs: %d file%s, %,d bytes (writes not yet in a table; not counted below)%n",
+                    logs, logs == 1 ? "" : "s", logBytes);
+            out.printf("Live data (merge of every table): %,d keys, %,d bytes%n", usage.liveKeys(), usage.liveBytes());
+            out.printf(Locale.ROOT, "Space amplification: %.2f (table bytes / live bytes)%n", usage.amplification());
+        } finally {
+            version.unref();
         }
     }
 

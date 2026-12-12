@@ -28,9 +28,12 @@ Requires JDK 25. The Maven Wrapper downloads Maven itself.
 ## Inspect a store
 
 ```
+java -jar core/target/lsm-kv-core-0.1.0-SNAPSHOT.jar stats <store dir>
 java -jar core/target/lsm-kv-core-0.1.0-SNAPSHOT.jar dump-manifest <store dir>
 java -jar core/target/lsm-kv-core-0.1.0-SNAPSHOT.jar dump-sst <store dir>/000005.sst
 ```
+
+`stats` prints each level's files, bytes and key range, the logs, and the tables' space amplification (table bytes over the bytes a full scan returns). All three commands only read: none of them opens the store, so they replay no log and start no compaction.
 
 Formats: [docs/FORMATS.md](docs/FORMATS.md). Design: [docs/DESIGN.md](docs/DESIGN.md). Tests: [docs/TESTING.md](docs/TESTING.md).
 

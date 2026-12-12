@@ -20,6 +20,7 @@ public final class Stats {
     private final LongAdder puts = new LongAdder();
     private final LongAdder deletes = new LongAdder();
     private final LongAdder writeBatches = new LongAdder();
+    private final LongAdder userBytes = new LongAdder();
     private final LongAdder gets = new LongAdder();
     private final LongAdder getsFromMemtable = new LongAdder();
     private final LongAdder getsFromImmutable = new LongAdder();
@@ -72,6 +73,30 @@ public final class Stats {
     /** Calls to {@code write}, {@code put} or {@code delete}; each applies one batch. */
     public long writeBatches() {
         return writeBatches.sum();
+    }
+
+    /** Bytes the application asked to write: key and value of every put, key of every delete. */
+    public long userBytes() {
+        return userBytes.sum();
+    }
+
+    /**
+     * Write amplification: bytes the store wrote to disk (log, flushed tables, compaction outputs) per
+     * byte the application wrote; {@code NaN} before the first write. Tables are prefix-compressed
+     * but carry an index and a Bloom filter, so one flushed copy costs about one byte per user byte;
+     * every compaction that rewrites the data adds about one more.
+     */
+    public double writeAmplification() {
+        return ratio(walBytes() + flushBytes() + compactionBytesWritten(), userBytes());
+    }
+
+    /** {@link #writeAmplification()} without the log: what flushes and compactions cost on their own. */
+    public double writeAmplificationWithoutWal() {
+        return ratio(flushBytes() + compactionBytesWritten(), userBytes());
+    }
+
+    private static double ratio(long written, long user) {
+        return user == 0 ? Double.NaN : (double) written / user;
     }
 
     /** Calls to {@code get}. */
@@ -349,6 +374,11 @@ public final class Stats {
         writeBatches.increment();
     }
 
+    /** Records {@code bytes} of keys and values written by the application. */
+    public void recordUserBytes(long bytes) {
+        userBytes.add(bytes);
+    }
+
     /** Records a call to {@code get}. */
     public void recordGet() {
         gets.increment();
@@ -385,6 +415,7 @@ public final class Stats {
         out.put("puts", puts());
         out.put("deletes", deletes());
         out.put("write_batches", writeBatches());
+        out.put("user_bytes", userBytes());
         out.put("gets", gets());
         out.put("gets_from_memtable", getsFromMemtable());
         out.put("gets_from_immutable", getsFromImmutable());
