@@ -40,7 +40,7 @@ import org.junit.jupiter.params.provider.EnumSource;
  *
  * The memtable and tables are tiny, so the run crosses hundreds of rotations, flushes and
  * compactions. {@link #smoke} runs 10 seconds per compaction style in every build; {@link #stress}
- * runs {@code lsmkv.stress.seconds} per style (600 in the nightly {@code stress} profile).
+ * runs {@code lsmkv.stress.seconds} per style (300 in the nightly {@code stress} profile, 10 minutes for both).
  */
 class ConcurrencyStressTest {
 

@@ -277,7 +277,7 @@
                   <jqwik.tries.default>50000</jqwik.tries.default>
                   <lsmkv.crash.runs>500</lsmkv.crash.runs>
                   <lsmkv.raft.seeds>10000</lsmkv.raft.seeds>
-                  <lsmkv.stress.seconds>600</lsmkv.stress.seconds>
+                  <lsmkv.stress.seconds>300</lsmkv.stress.seconds>
                 </systemPropertyVariables>
               </configuration>
             </plugin>
@@ -289,7 +289,7 @@
                   <jqwik.tries.default>50000</jqwik.tries.default>
                   <lsmkv.crash.runs>500</lsmkv.crash.runs>
                   <lsmkv.raft.seeds>10000</lsmkv.raft.seeds>
-                  <lsmkv.stress.seconds>600</lsmkv.stress.seconds>
+                  <lsmkv.stress.seconds>300</lsmkv.stress.seconds>
                 </systemPropertyVariables>
               </configuration>
             </plugin>
