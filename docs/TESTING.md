@@ -5,17 +5,22 @@
 | Kind | What it proves | Where | Per build | Nightly |
 |---|---|---|---|---|
 | Unit | Each component in isolation | `*Test` next to each package | always | always |
-| Model-based | The store behaves exactly like a `TreeMap`, under every combination of Bloom on/off × cache on/off × restart interval 1/16 | `LsmStoreOracleTest`, `testkit/OracleModel` | 1,000 sequences | 50,000 |
+| Model-based | The store behaves exactly like a `TreeMap` through flushes, compactions and reopens, under 24 configurations (Bloom on/off × cache on/off × restart interval 1/16 × three tree shapes, one of them universal compaction) | `LsmStoreOracleTest`, `testkit/OracleModel` | 1,000 sequences | 50,000 |
+| Layout invariants | Every MANIFEST the store commits lists each table once, keeps L0 newest first and deeper levels sorted and disjoint, and names only tables that exist with the recorded size; no listed table is ever deleted | `testkit/InvariantChecker` (in the oracle, stress and compaction tests) | always | always |
+| Compaction | The newest value wins across levels; tombstones shadow until a base-level compaction drops both; trivial moves; the compact pointer rotates; deleting everything leaves no tables (both styles); the picker's scores and universal windows | `CompactionTest`, `UniversalCompactionTest`, `TombstoneGcTest`, `CompactionPickerTest` | always | always |
+| Concurrency | 8 writers, 8 readers and 2 scanners during constant flushes and compactions: no value goes backwards, no completed write is missed, scans stay sorted, and the final state survives a reopen; the lock-free skip list publishes nodes safely | `ConcurrencyStressTest` (both styles), `SkipListConcurrencyTest`, `testkit/IteratorLeakCheck` (every test) | 10 s per style | 600 s per style |
 | Read-path I/O | Absent keys read no data blocks (only false positives do); a hot key is read from disk once; theoretical false-positive rates hold | `BloomReadTest`, `BlockCacheTest`, `BloomFilterTest` (with `testkit/CountingEnv`) | always | always |
 | Reference models | The LRU matches `LinkedHashMap(accessOrder = true)`; Murmur3 matches Guava on 10k inputs; the loser tree merges like the heap with log₂k comparisons | `LruCacheTest`, `Murmur3Test`, `LoserTreeTest` | always | always |
 | Format / corruption | Every truncation and byte flip is detected, never misread | `LogTest`, `FramedRecordTest`, `WriteBatchCodingTest` | always | always |
 | Process crash | No acknowledged write lost, no phantom write | `DurabilityCrashIT`, `testkit/CrashHarness` | 25 rounds | 500 |
 | Crash mid-flush | Every flush step and the MANIFEST rename are crash-safe; recovery leaves no debris and is idempotent | `FlushCrashPointIT` | 3 points × 4 rounds + 1 | same |
-| Power loss | Each sync policy keeps what it promises | `PowerLossTest`, `GroupCommitTest`, `WalFailureTest` | always | always |
+| Crash mid-compaction | A crash after the outputs are written, or after the MANIFEST names them, loses nothing; recovery deletes the outputs or the inputs as orphans | `CompactionCrashPointIT` | 2 points × 4 rounds | same |
+| Power loss | Each sync policy keeps what it promises, including when the power goes mid-compaction (both styles) | `PowerLossTest`, `PowerLossCompactionTest`, `GroupCommitTest`, `WalFailureTest` | always | always |
+| Background errors | A failed flush or compaction makes writes fail fast while reads keep working, and close still succeeds; open iterators keep compacted-away files readable | `BackgroundErrorTest`, `PinnedFilesTest` | always | always |
 
 ## Model-based testing (the oracle)
 
-[`OracleModel`](../core/src/test/java/io/github/surya_8143/lsmkv/testkit/OracleModel.java) generates random sequences of `Put`, `Delete`, `Get`, `Scan(start, end, limit)`, `Batch`, `Reopen` and `Flush` over a 200-key space. Each sequence also draws one of 8 store configurations, so every combination of Bloom filters, block cache and restart interval is exercised in every build. The key space mixes `k%03d` strings, prefixes like `k1`/`k10`, big-endian integers with the high bit set, and `0x00`/`0xFF`. Every operation is mirrored into a `TreeMap` with unsigned byte order, and every read must agree.
+[`OracleModel`](../core/src/test/java/io/github/surya_8143/lsmkv/testkit/OracleModel.java) generates random sequences of `Put`, `Delete`, `Get`, `Scan(start, end, limit)`, `Batch`, `Reopen`, `Flush` and `CompactAll` over a 200-key space. Each sequence also draws one of 24 store configurations, so every combination of Bloom filters, block cache, restart interval and tree shape is exercised in every build. The shapes are the `forTesting()` sizes; a tiny tree (2 KiB memtables and tables, a 4 KiB level 1 doubling per level, level-0 triggers 2/3/4), where a sequence's few dozen KB spread over several levels and writes hit every kind of stall; and the same tiny sizes with universal compaction. An `InvariantChecker` wraps each sequence's env (see below). The key space mixes `k%03d` strings, prefixes like `k1`/`k10`, big-endian integers with the high bit set, and `0x00`/`0xFF`. Every operation is mirrored into a `TreeMap` with unsigned byte order, and every read must agree.
 
 jqwik shrinks a failing sequence to a minimal one. `OracleModelTest` checks the oracle itself: planted bugs (a lost delete, an unbounded scan, a dropped batch) must be caught.
 
@@ -23,6 +28,18 @@ Run one property with its statistics shown:
 ```
 .\mvnw.cmd -B -pl core test "-Dtest=LsmStoreOracleTest" "-Djqwik.reporting.onlyfailures=false"
 ```
+
+## Layout invariants: `InvariantChecker`
+
+[`InvariantChecker`](../core/src/test/java/io/github/surya_8143/lsmkv/testkit/InvariantChecker.java) is an env wrapper. `VersionSet.logAndApply` ends every layout change by renaming `MANIFEST.tmp` over `MANIFEST`, so after each such rename the checker reads the MANIFEST back from disk and checks it independently of the store's code:
+- no table is listed twice;
+- level 0 is newest first;
+- every deeper level is sorted and its tables don't overlap;
+- every listed table exists on disk with the recorded size.
+
+It also flags the deletion of any table the latest MANIFEST still lists. Violations are collected, not thrown, so the store behaves exactly as without the checker; tests call `assertClean()` at the end. The store runs its own `Version.checkInvariants()` before each MANIFEST write (in paranoid mode), so the checker is a second, outside opinion that also covers what is on disk.
+
+As a check, making `logAndApply` mark trivially moved tables obsolete (they would then be deleted while still listed) fails `CompactionTest` with "12 invariant violation(s) after 35 MANIFEST(s): deleted table 23 while the MANIFEST still lists it …".
 
 ## Crash testing
 
@@ -37,12 +54,13 @@ The harness then reopens the directory and checks:
 
 `CrashHarnessTest` proves the verifier rejects lost, wrong, missing and phantom keys. Replay a failure with `-Dlsmkv.crash.seed=<seed>`, which is printed at the start of each run.
 
-The writer uses a 4 KiB memtable, so it flushes every few writes and kills land mid-flush too. The crash points are:
+The writer uses a 4 KiB memtable, so it flushes every few writes and compacts every dozen or so, and kills land mid-flush and mid-compaction too. The crash points are:
 - `wal.after-append`, `wal.after-sync`;
 - `flush.after-table-write`, `flush.after-manifest`;
+- `compaction.after-outputs`, `compaction.after-manifest`;
 - `manifest.after-tmp-write`.
 
-A MANIFEST crash point can fire inside the child's own recovery, before it acknowledges anything; the harness treats that as a crash during recovery and verifies the next recovery. `FlushCrashPointIT` additionally checks the files after every crash:
+A MANIFEST crash point can fire inside the child's own recovery, before it acknowledges anything; the harness treats that as a crash during recovery and verifies the next recovery. `FlushCrashPointIT` and `CompactionCrashPointIT` additionally check the files after every crash:
 - no orphan `.sst`;
 - no `MANIFEST.tmp`;
 - every table the MANIFEST names exists;
@@ -55,6 +73,8 @@ A killed process leaves its writes in the OS page cache, so crash tests can't te
 - deletes files that were never made durable;
 - cuts the rest back to their synced length, optionally keeping a random prefix of the unsynced bytes, which produces torn records.
 
-`fakeSync` makes "durable" writes nearly free, so these tests run fast. As a check, removing the directory fsync from `LsmStore.open` makes every power-loss test fail. The simulation also injects write and fsync failures (`failAfterBytes`, `failSyncs`).
+`fakeSync` makes "durable" writes nearly free, so these tests run fast. As a check, removing the directory fsync from `LsmStore.open` makes every power-loss test fail.
+
+`cutPowerAfterRenameTo("MANIFEST")` cuts the power at one exact moment: a new MANIFEST has taken effect, but the directory sync after it hasn't run. `PowerLossCompactionTest` does this during a compaction, and the first version of the test **found a real bug**. The compaction's output tables were fsynced, but their directory entries only became durable with the sync *after* the rename. The cut therefore left a durable MANIFEST naming tables that no longer existed, and the store couldn't open (`NoSuchFileException: 000081.sst`). Flushes had the same window. `Manifest.write` now also syncs the directory *before* the rename, as RocksDB does before it commits a flush or compaction. The test's second half cuts the power at random moments while compactions run in the background, ten cycles per style. The simulation also injects write and fsync failures (`failAfterBytes`, `failSyncs`).
 
 Simplifications: renames, deletes and truncations are durable immediately, and unsynced data is lost as a prefix; real write-back can persist later pages first, and zero-filled tails are tested separately in `LogTest`.

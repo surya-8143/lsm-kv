@@ -2,6 +2,7 @@ package io.github.surya_8143.lsmkv;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.surya_8143.lsmkv.testkit.InvariantChecker;
 import io.github.surya_8143.lsmkv.testkit.NoSyncEnv;
 import io.github.surya_8143.lsmkv.util.Bytes;
 import io.github.surya_8143.lsmkv.wal.SyncPolicy;
@@ -19,8 +20,9 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLongArray;
 import org.junit.jupiter.api.Tag;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * Writers, readers and scanners on one store while it flushes and compacts in the background.
@@ -33,11 +35,12 @@ import org.junit.jupiter.api.io.TempDir;
  *   <li>2 scanners run full scans: keys come strictly in order (so no duplicates), and between one
  *       scan and the next no key's value goes backwards or disappears.</li>
  *   <li>At the end the store is closed, reopened and compared with the writers' final counters.</li>
+ *   <li>Throughout, an {@link InvariantChecker} checks every MANIFEST the store commits.</li>
  * </ul>
  *
  * The memtable and tables are tiny, so the run crosses hundreds of rotations, flushes and
- * compactions. {@link #smoke} runs 10 seconds in every build; {@link #stress} runs
- * {@code lsmkv.stress.seconds} (600 in the nightly {@code stress} profile).
+ * compactions. {@link #smoke} runs 10 seconds per compaction style in every build; {@link #stress}
+ * runs {@code lsmkv.stress.seconds} per style (600 in the nightly {@code stress} profile).
  */
 class ConcurrencyStressTest {
 
@@ -51,21 +54,25 @@ class ConcurrencyStressTest {
     @TempDir
     Path dir;
 
-    @Test
-    void smoke() throws Exception {
-        run(Duration.ofSeconds(10));
+    @ParameterizedTest
+    @EnumSource(CompactionStyle.class)
+    void smoke(CompactionStyle style) throws Exception {
+        run(style, Duration.ofSeconds(10));
     }
 
-    @Test
+    @ParameterizedTest
+    @EnumSource(CompactionStyle.class)
     @Tag("stress")
-    void stress() throws Exception {
-        run(Duration.ofSeconds(Long.getLong("lsmkv.stress.seconds", 10)));
+    void stress(CompactionStyle style) throws Exception {
+        run(style, Duration.ofSeconds(Long.getLong("lsmkv.stress.seconds", 10)));
     }
 
-    private void run(Duration duration) throws Exception {
+    private void run(CompactionStyle style, Duration duration) throws Exception {
+        InvariantChecker checker = new InvariantChecker(NoSyncEnv.INSTANCE);
         Options options = Options.forTesting().toBuilder()
                 .syncPolicy(SyncPolicy.NONE)
-                .env(NoSyncEnv.INSTANCE)
+                .env(checker)
+                .compactionStyle(style)
                 .memtableSize(16 * 1024)
                 .targetFileSize(16 * 1024)
                 .level1MaxBytes(64 * 1024)
@@ -163,6 +170,8 @@ class ConcurrencyStressTest {
         try (LsmStore reopened = LsmStore.open(dir, options)) {
             assertFinalState(reopened, written);
         }
+        assertThat(checker.manifestsChecked()).isGreaterThan(10);
+        checker.assertClean();
     }
 
     private static void assertFinalState(LsmStore store, AtomicLongArray written) throws IOException {

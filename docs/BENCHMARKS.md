@@ -225,7 +225,7 @@ Phase 3's own code ran at a fifth of its recorded speed: the laptop was on batte
 
 ## Leveled vs universal compaction (Phase 5.6)
 
-`CompactionComparison` (in `bench`) runs the same workload under both styles in one JVM and counts bytes and table probes, not time, so its numbers don't depend on the machine's speed. Default options (4 MiB memtable and tables, level-0 trigger 4, 10 MiB L1 growing 10× per level), `--sync none`, 16-byte keys, 100-byte values, no block cache.
+`CompactionComparison` (in `bench`) runs the same workload under both styles in one JVM and counts bytes and table probes, not time, so its numbers don't depend on the machine's speed. Default options (4 MiB memtable, 2 MiB tables, level-0 trigger 4, 10 MiB L1 growing 10× per level), `--sync none`, 16-byte keys, 100-byte values, no block cache.
 
 1. Fill N keys in random order and wait for background work.
 2. Overwrite random keys, sampling space amplification (a full merge of the tables) after each chunk, without waiting for compaction, so samples land at random points between merges.

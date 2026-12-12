@@ -4,6 +4,7 @@ import static io.github.surya_8143.lsmkv.BackgroundFlushTest.waitFor;
 import static io.github.surya_8143.lsmkv.util.Bytes.utf8;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.surya_8143.lsmkv.testkit.InvariantChecker;
 import io.github.surya_8143.lsmkv.testkit.NoSyncEnv;
 import io.github.surya_8143.lsmkv.testkit.TableGateEnv;
 import io.github.surya_8143.lsmkv.util.Bytes;
@@ -19,6 +20,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -30,8 +32,15 @@ class CompactionTest {
     @TempDir
     Path dir;
 
+    private final InvariantChecker checker = new InvariantChecker(NoSyncEnv.INSTANCE);
     private final Options options = Options.forTesting().toBuilder()
-            .syncPolicy(SyncPolicy.NONE).env(NoSyncEnv.INSTANCE).build();
+            .syncPolicy(SyncPolicy.NONE).env(checker).build();
+
+    /** Every MANIFEST any test here committed passed the {@link InvariantChecker}. */
+    @AfterEach
+    void everyCommittedLayoutWasValid() {
+        checker.assertClean();
+    }
 
     @Test
     void theNewestValueWinsAcrossLevels() throws IOException {

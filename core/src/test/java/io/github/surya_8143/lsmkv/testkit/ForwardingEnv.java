@@ -9,11 +9,25 @@ import io.github.surya_8143.lsmkv.env.WritableFile;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Objects;
 
-/** An {@link Env} that forwards everything to {@link NioEnv}; tests override the calls they want to intercept. */
+/**
+ * An {@link Env} that forwards everything to another env ({@link NioEnv} by default); tests override
+ * the calls they want to intercept. Wrappers stack: {@link InvariantChecker} over {@link NoSyncEnv}.
+ */
 public class ForwardingEnv implements Env {
 
-    protected final Env delegate = NioEnv.INSTANCE;
+    protected final Env delegate;
+
+    /** Forwards to {@link NioEnv}. */
+    public ForwardingEnv() {
+        this(NioEnv.INSTANCE);
+    }
+
+    /** Forwards to {@code delegate}. */
+    protected ForwardingEnv(Env delegate) {
+        this.delegate = Objects.requireNonNull(delegate, "delegate");
+    }
 
     @Override
     public WritableFile newWritableFile(Path path) throws IOException {

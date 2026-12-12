@@ -1,5 +1,6 @@
 package io.github.surya_8143.lsmkv;
 
+import io.github.surya_8143.lsmkv.testkit.InvariantChecker;
 import io.github.surya_8143.lsmkv.testkit.NoSyncEnv;
 import io.github.surya_8143.lsmkv.testkit.OracleModel;
 import io.github.surya_8143.lsmkv.testkit.OracleModel.Capability;
@@ -20,7 +21,8 @@ import net.jqwik.api.Provide;
 
 /**
  * The store must behave exactly like a {@code TreeMap} for any sequence of operations it supports.
- * Runs {@code jqwik.tries.default} sequences (1,000 per build, 50,000 nightly).
+ * Runs {@code jqwik.tries.default} sequences (1,000 per build, 50,000 nightly). An
+ * {@link InvariantChecker} checks every MANIFEST each sequence commits.
  */
 class LsmStoreOracleTest {
 
@@ -32,11 +34,13 @@ class LsmStoreOracleTest {
     void behavesLikeATreeMap(@ForAll("operations") List<Op> ops, @ForAll("configurations") Options options)
             throws IOException {
         Path dir = TempDirs.create("oracle");
-        try (StoreTarget target = new StoreTarget(dir, options)) {
+        InvariantChecker checker = new InvariantChecker(NoSyncEnv.INSTANCE);
+        try (StoreTarget target = new StoreTarget(dir, options.toBuilder().env(checker).build())) {
             OracleModel.run(ops, target);
         } finally {
             TempDirs.deleteRecursively(dir);
         }
+        checker.assertClean();
     }
 
     @Provide

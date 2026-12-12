@@ -3,6 +3,7 @@ package io.github.surya_8143.lsmkv;
 import static io.github.surya_8143.lsmkv.util.Bytes.utf8;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.surya_8143.lsmkv.testkit.InvariantChecker;
 import io.github.surya_8143.lsmkv.testkit.NoSyncEnv;
 import io.github.surya_8143.lsmkv.version.FileMeta;
 import io.github.surya_8143.lsmkv.version.Version;
@@ -12,6 +13,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.SplittableRandom;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -21,9 +23,16 @@ class UniversalCompactionTest {
     @TempDir
     Path dir;
 
+    private final InvariantChecker checker = new InvariantChecker(NoSyncEnv.INSTANCE);
     private final Options options = Options.forTesting().toBuilder()
-            .syncPolicy(SyncPolicy.NONE).env(NoSyncEnv.INSTANCE)
+            .syncPolicy(SyncPolicy.NONE).env(checker)
             .compactionStyle(CompactionStyle.UNIVERSAL).build();
+
+    /** Every MANIFEST any test here committed passed the {@link InvariantChecker}. */
+    @AfterEach
+    void everyCommittedLayoutWasValid() {
+        checker.assertClean();
+    }
 
     @Test
     void dataStaysOnLevelZeroAsAFewSortedRunsAndTheNewestValueWins() throws IOException {

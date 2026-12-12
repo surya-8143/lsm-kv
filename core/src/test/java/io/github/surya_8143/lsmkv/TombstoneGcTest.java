@@ -3,14 +3,16 @@ package io.github.surya_8143.lsmkv;
 import static io.github.surya_8143.lsmkv.util.Bytes.utf8;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.surya_8143.lsmkv.testkit.InvariantChecker;
 import io.github.surya_8143.lsmkv.testkit.NoSyncEnv;
 import io.github.surya_8143.lsmkv.wal.SyncPolicy;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.stream.Stream;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /** Deleted data really goes away: once everything is deleted and compacted, no table is left. */
 class TombstoneGcTest {
@@ -20,10 +22,12 @@ class TombstoneGcTest {
     @TempDir
     Path dir;
 
-    @Test
-    void deletingEverythingAndCompactingLeavesNoTables() throws IOException {
+    @ParameterizedTest
+    @EnumSource(CompactionStyle.class)
+    void deletingEverythingAndCompactingLeavesNoTables(CompactionStyle style) throws IOException {
+        InvariantChecker checker = new InvariantChecker(NoSyncEnv.INSTANCE);
         Options options = Options.defaults().toBuilder().memtableSize(512 * 1024).targetFileSize(256 * 1024)
-                .level1MaxBytes(1024 * 1024).syncPolicy(SyncPolicy.NONE).env(NoSyncEnv.INSTANCE).build();
+                .level1MaxBytes(1024 * 1024).compactionStyle(style).syncPolicy(SyncPolicy.NONE).env(checker).build();
         try (LsmStore store = LsmStore.open(dir, options)) {
             for (int i = 0; i < KEYS; i++) {
                 store.put(key(i), utf8("value-" + i));
@@ -49,10 +53,11 @@ class TombstoneGcTest {
                 assertThat(it.hasNext()).isFalse();
             }
         }
-        try (LsmStore store = LsmStore.open(dir, Options.defaults().toBuilder().env(NoSyncEnv.INSTANCE).build())) {
+        try (LsmStore store = LsmStore.open(dir, options)) {
             assertThat(store.versionForTesting().totalFiles()).isZero();
             assertThat(store.get(key(0))).isNull();
         }
+        checker.assertClean();
     }
 
     private long tableFiles() throws IOException {
