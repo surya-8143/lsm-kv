@@ -144,3 +144,104 @@ A lookup asks the filter before the index. "No" is certain, and the table is ski
 ### Merging: loser tree vs heap
 
 A scan merges up to dozens of sources. A binary heap costs about 2·log₂k comparisons per output, because sift-down compares against both children at each level. A [loser tree](../core/src/main/java/io/github/surya_8143/lsmkv/iterator/LoserTree.java) stores each match's loser, so replaying the winner's path costs exactly one comparison per level. Measured: log₂k comparisons per advance (3/4/6 at k = 8/16/64) against 5.7/7.7/11.3 for the heap, and 1.5–2× faster for 5 of 6 tested k. The loser tree is the default; the heap remains as a strategy option.
+
+## 5. Compaction
+
+**Problem.** Every flush adds a level-0 table, and level-0 tables overlap. Left alone, a lookup checks every one of them, deleted and overwritten data is never reclaimed, and a scan merges hundreds of sources. Compaction merges tables to bound all three. Any compaction policy trades three costs against each other (the **RUM conjecture**: read, update, memory/space):
+- read amplification: tables checked per lookup;
+- write amplification: bytes written to disk per byte the user wrote;
+- space amplification: bytes on disk per live byte.
+
+### Leveled compaction (the default)
+
+**Shape.** Level 0 holds whole flushed tables, newest first, which may overlap. Each level n ≥ 1 is **one sorted run**: tables sorted by key, never overlapping, with a byte budget of `level1MaxBytes` (10 MiB) × `levelMultiplier`ⁿ⁻¹ (10×). A lookup checks every L0 table and then at most one table per deeper level, found by binary search on `largest` ([LevelIterator.java:63](../core/src/main/java/io/github/surya_8143/lsmkv/iterator/LevelIterator.java#L63)).
+
+**Which level** ([CompactionPicker.java:59](../core/src/main/java/io/github/surya_8143/lsmkv/compaction/CompactionPicker.java#L59)). Each level gets a score: L0 = files / `l0CompactionTrigger` (4), since every L0 file costs every lookup. Level n = bytes / budget. The highest score ≥ 1 wins.
+
+**Which files.**
+- From L0: all of its files, so whatever stays in L0 is always newer than L1.
+- From level n: one file, the first after that level's **compact pointer** (the largest key of its previous compaction, kept in the MANIFEST), wrapping around. Successive compactions therefore sweep the key space round robin instead of rewriting the same hot range ([CompactionPicker.java:156](../core/src/main/java/io/github/surya_8143/lsmkv/compaction/CompactionPicker.java#L156)).
+- Either way, plus every next-level file that overlaps the inputs' key range.
+
+**The job** ([CompactionJob.java:82](../core/src/main/java/io/github/surya_8143/lsmkv/compaction/CompactionJob.java#L82)):
+```
+trivial move?  (one input, nothing overlapping below, not manual)
+   └─ yes: MANIFEST edit "delete from n, add to n+1"; no bytes rewritten
+merge(L0 newest→oldest | the input) + LevelIterator(next-level inputs)   // newest version of each key wins
+   drop a tombstone if no level below the output could hold its key  (isBaseLevelForKey)
+   cut an output table at targetFileSize
+crash point compaction.after-outputs
+logAndApply(delete inputs, add outputs, compact pointer)                 // the commit point
+crash point compaction.after-manifest
+inputs marked obsolete: deleted when the last reader releases them
+```
+
+**When can a tombstone be dropped?** Only when nothing older could resurrect the key. That holds when no table in any level below the output overlaps it ([Compaction.java:96](../core/src/main/java/io/github/surya_8143/lsmkv/compaction/Compaction.java#L96)). Drop it any earlier and an older value in a deeper level would reappear. `CompactionTest` and `TombstoneGcTest` check that both the value and its tombstone eventually disappear.
+
+**Flow control.** Writers slow down once L0 reaches `l0SlowdownTrigger` (8 files): each write sleeps 1 ms once, which spreads the delay over many writes. At `l0StopTrigger` (12 files) they wait for compaction (`makeRoomForWrite`, [LsmStore.java:719](../core/src/main/java/io/github/surya_8143/lsmkv/LsmStore.java#L719)). Without a stop, a writer faster than compaction would grow L0, and with it read amplification, without bound.
+
+### Universal compaction (`compactionStyle = UNIVERSAL`)
+
+Every table stays on level 0 as a **sorted run**, newest first. Once there are at least `l0CompactionTrigger` runs, the picker grows a window from the newest run, adding the next older run while its size is ≤ 1.2 × the window so far, and merges the window if it has at least two runs ([CompactionPicker.java:129](../core/src/main/java/io/github/surya_8143/lsmkv/compaction/CompactionPicker.java#L129)). The output is one unsplit table that takes the window's place. Since the window always starts at the newest run, file-number order stays age order. Tombstones are dropped only if the window includes the oldest run. If no window qualifies and the runs reach the slowdown trigger, the newest runs are merged anyway. Without this fallback, runs that grow too fast would pile up to the stop trigger with nothing eligible, and writers would wait forever.
+
+**Measured** (1M keys, then 2M random overwrites; [BENCHMARKS.md](BENCHMARKS.md#leveled-vs-universal-compaction-phase-56)):
+
+| | Write amp | Space amp (mean / max) | Tables probed per lookup | Blocks read per lookup |
+|---|---|---|---|---|
+| Leveled | 7.22 | 1.11 / 1.13 | 1.61 | 1.01 |
+| Universal | 3.74 | 1.35 / 1.88 | 3.66 | 1.02 |
+
+Universal halves write amplification because it merges runs of similar size. Leveled instead merges a small input into a level ten times larger. The price is space: overwritten versions live until their runs meet, and a big merge temporarily needs room for its inputs and its output. Lookups also probe more tables. Bloom filters reject almost all of those probes, so the extra cost is CPU, not I/O. Scans pay it fully.
+
+**Alternatives.**
+- **Pure size-tiered (Cassandra STCS):** like universal, with buckets of similar-size tables; the same trade-offs.
+- **Dynamic level sizes (RocksDB `level_compaction_dynamic_level_bytes`):** size levels from the last one up, so the last level always holds ~90% of the data. Our fixed budgets explain the small run's 1.52 space amplification: with 23 MB of data, the last level is only about twice L1.
+- **Subcompactions and parallel compaction threads:** split a big compaction by key range across threads. One background thread is enough at this scale.
+
+## 6. Background work, lifetimes and concurrency
+
+**Problem.** Flushes and compactions take seconds and must not block writers or readers. Readers may still be using tables that a compaction just replaced. On Windows, a file that is open can't be deleted.
+
+**One background thread** (`lsmkv-bg`, [LsmStore.java:850](../core/src/main/java/io/github/surya_8143/lsmkv/LsmStore.java#L850)) waits on `bgWork`. Its priorities:
+1. Flush the immutable memtable first, since writers may be waiting for it.
+2. Then run a requested manual compaction.
+3. Then the compaction the picker chooses.
+
+After each step it signals `bgDone` and looks again. The memtable is rotated by the write leader: sync and close the log, start a new one, freeze `mem` as `imm`, start a fresh memtable. So writes continue while `imm` is flushed. The cost, as in LevelDB: a long compaction delays the next flush.
+
+**Lifetimes: reference counting.**
+- [`TableHandle`](../core/src/main/java/io/github/surya_8143/lsmkv/version/TableHandle.java) is one open table. Each version that lists it holds a reference, and the handle closes when the last one goes. It **deletes its file only if** a MANIFEST edit removed it (`markObsolete`). At shutdown every count reaches zero but nothing is obsolete, so nothing is deleted.
+- [`SuperVersion`](../core/src/main/java/io/github/surya_8143/lsmkv/version/SuperVersion.java) bundles the memtable, the immutable memtable and the table version.
+- A read pins the current super version by taking a reference under a tiny lock (`svLock`), then works with no lock at all. Without that lock, a reader could load the pointer just as the store releases the last reference to that super version.
+- Scans pin it until they are closed. A compaction can therefore replace tables mid-scan: the old files stay readable and are deleted afterwards (`PinnedFilesTest`). A test extension fails any test that leaves an iterator open.
+
+**Lock-free memtable reads** ([SkipList.java:35](../core/src/main/java/io/github/surya_8143/lsmkv/memtable/SkipList.java#L35)). The write queue guarantees a single writer, so the skip list needs no lock for readers:
+- A new node's forward pointers are filled with plain writes ([SkipList.java:155](../core/src/main/java/io/github/surya_8143/lsmkv/memtable/SkipList.java#L155)), then the node is linked bottom-up with volatile writes ([SkipList.java:159](../core/src/main/java/io/github/surya_8143/lsmkv/memtable/SkipList.java#L159)).
+- A volatile write *happens-before* any read that sees it, so a reader that finds the node sees it fully built.
+- Bottom-up linking keeps level 0, the complete list, correct at every instant. Upper levels are only shortcuts, and a reader that misses one just walks further.
+- An overwrite is one volatile write of an immutable `Value`, so a reader sees the old value or the new one, never a mix.
+
+Measured with 1 writer and 1/4/8 readers, total reader throughput went from 0.013/0.20/1.09 to 0.61/2.58/4.90 M ops/s, and the writer no longer starves ([BENCHMARKS.md](BENCHMARKS.md#memtable-read-scaling-phase-54)). Scans read the live memtable, so they are *weakly consistent*: a write made during a scan may or may not appear, but a scan never sees a torn value and never goes backwards.
+
+**Lock order:** write queue → log lock (only to record a failure) → `mutex` → `svLock`. Readers take only `svLock`, briefly. The background thread takes `mutex` only to hand work over, never while doing I/O.
+
+**Errors.** The first failure to write the log, a table or the MANIFEST, in the foreground or the background, is kept as `bgError`. From then on:
+- writes fail fast;
+- reads keep working from what is already installed;
+- `close()` still succeeds;
+- the next open recovers from the last durable state (`BackgroundErrorTest`).
+
+There is no retry: after a failed write it's unknown what reached the disk, and only recovery knows how to read the disk back.
+
+**Crash safety of a layout change.** `logAndApply` is the commit point:
+1. Write `MANIFEST.tmp` and fsync it.
+2. Fsync the directory, so every new table it names is durable.
+3. Rename it over `MANIFEST`.
+4. Fsync the directory again.
+
+Only then are the replaced tables marked obsolete. A crash before the rename leaves the old layout; recovery deletes the new tables as orphans. A crash after it leaves the new layout; recovery deletes the old tables. Step 2 was added in Phase 5: a simulated power cut right after a compaction's rename left a MANIFEST naming tables whose directory entries were never made durable (`PowerLossCompactionTest`). `testkit/InvariantChecker` re-reads every MANIFEST the tests commit and checks that its layout is valid and that every table it lists exists on disk.
+
+**Alternatives.**
+- **A thread pool for compactions (RocksDB `max_background_jobs`):** more throughput on many cores, at the price of picking non-conflicting compactions concurrently.
+- **Hazard pointers or epochs** instead of reference counts: cheaper for very hot reads, but much harder to get right in Java, where the GC already handles memory safety and only file lifetimes need counting.
+- **A lock-free multi-writer skip list (`ConcurrentSkipListMap`):** not needed, because group commit already gives one writer. A single writer also makes the reasoning far simpler: no CAS loops, no helping, no deletion races.

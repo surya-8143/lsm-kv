@@ -12,8 +12,8 @@ A crash-safe, persistent key-value store built from scratch in Java 25 on a log-
 | Phase 2 | Write-ahead log with group commit and three sync policies; kill-and-recover and simulated power-loss tests | done |
 | `v0.1` | SSTables, flush, MANIFEST and crash-safe recovery: a persistent single-node store | done |
 | Phase 4 | Bloom filters (16× faster absent-key lookups), sharded LRU block cache, loser-tree merge | done |
-| `v0.2` | Leveled compaction, background flush and compaction, lock-free memtable reads | next |
-| `v1.0` | Redis-protocol server, benchmarks, documentation | planned |
+| `v0.2` | Leveled compaction (universal as an option), background flush and compaction with write stalls, lock-free memtable reads, write/space amplification metrics | done |
+| `v1.0` | Redis-protocol server, benchmarks, documentation | next |
 | `v1.1` | 3-node replication with a from-scratch Raft implementation | planned |
 
 ## Build
@@ -35,7 +35,16 @@ java -jar core/target/lsm-kv-core-0.1.0-SNAPSHOT.jar dump-sst <store dir>/000005
 
 `stats` prints each level's files, bytes and key range, the logs, and the tables' space amplification (table bytes over the bytes a full scan returns). All three commands only read: none of them opens the store, so they replay no log and start no compaction.
 
-Formats: [docs/FORMATS.md](docs/FORMATS.md). Design: [docs/DESIGN.md](docs/DESIGN.md). Tests: [docs/TESTING.md](docs/TESTING.md).
+## Compaction styles
+
+`Options.compactionStyle` picks the trade-off. Measured at 1M keys with 2M random overwrites ([details](docs/BENCHMARKS.md#leveled-vs-universal-compaction-phase-56)):
+
+| Style | Write amplification | Space amplification (mean) | Tables probed per lookup |
+|---|---|---|---|
+| `LEVELED` (default) | 7.2 | 1.11 | 1.6 |
+| `UNIVERSAL` | 3.7 | 1.35 | 3.7 |
+
+Formats: [docs/FORMATS.md](docs/FORMATS.md). Design: [docs/DESIGN.md](docs/DESIGN.md). Tests: [docs/TESTING.md](docs/TESTING.md). Benchmarks: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## License
 
