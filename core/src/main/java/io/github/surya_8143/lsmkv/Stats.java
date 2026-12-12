@@ -227,7 +227,7 @@ public final class Stats {
         backgroundError = String.valueOf(failure);
     }
 
-    /** Compactions (trivial moves included) whose inputs came from {@code level} into the next one. */
+    /** Compactions (trivial moves included) whose inputs came from {@code level}. */
     public long compactions(int level) {
         return compactions[level].sum();
     }
@@ -262,12 +262,15 @@ public final class Stats {
         return trivialMoves.sum();
     }
 
-    /** Records a compaction from {@code level}; byte counts are per level, indexed like the stats. */
-    public void recordCompaction(int level, long readFromLevel, long readFromNext, long written) {
+    /**
+     * Records a compaction from {@code level} into {@code outputLevel} ({@code level + 1}, or the same
+     * level for a universal merge of level-0 runs); byte counts are per level, indexed like the stats.
+     */
+    public void recordCompaction(int level, int outputLevel, long readFromLevel, long readFromNext, long written) {
         compactions[level].increment();
         compactionBytesRead[level].add(readFromLevel);
-        compactionBytesRead[level + 1].add(readFromNext);
-        compactionBytesWritten[level + 1].add(written);
+        compactionBytesRead[outputLevel].add(readFromNext);
+        compactionBytesWritten[outputLevel].add(written);
     }
 
     /** Records a trivial move from {@code level} to the next one. */

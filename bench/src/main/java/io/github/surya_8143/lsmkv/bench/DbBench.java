@@ -1,5 +1,6 @@
 package io.github.surya_8143.lsmkv.bench;
 
+import io.github.surya_8143.lsmkv.CompactionStyle;
 import io.github.surya_8143.lsmkv.KvIterator;
 import io.github.surya_8143.lsmkv.LsmStore;
 import io.github.surya_8143.lsmkv.Options;
@@ -18,6 +19,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.SplittableRandom;
 import java.util.concurrent.CountDownLatch;
@@ -35,7 +37,7 @@ import org.HdrHistogram.Histogram;
  *   java -cp bench/target/bench.jar io.github.surya_8143.lsmkv.bench.DbBench \
  *        --workload readrandom,readmissing --num 1000000 --reads 200000 --threads 1 \
  *        --value-size 100 --sync none --bloom-bits 10 --cache-mb 64 --block-size 4096 \
- *        --restart-interval 16 --dir bench-data --out bench-results/reads.csv
+ *        --restart-interval 16 --compaction leveled,universal --dir bench-data --out bench-results/reads.csv
  * </pre>
  *
  * <p>Every flag except {@code --num}, {@code --reads}, {@code --value-size}, {@code --dir} and
@@ -45,15 +47,22 @@ import org.HdrHistogram.Histogram;
  * <ul>
  *   <li>{@code fillrandom}: {@code --num} puts of random 16-byte keys (timed).</li>
  *   <li>Read workloads first fill {@code --num} keys (untimed, {@code sync none}, random order) and
- *       reopen the store, so the memtable is flushed and the block cache is cold, then warm up with
- *       10% of {@code --reads} and measure {@code --reads} operations:
+ *       reopen the store, so the memtable is flushed and the block cache is cold, wait until
+ *       background compaction has settled, then warm up with 10% of {@code --reads} and measure
+ *       {@code --reads} operations:
  *     <ul>
  *       <li>{@code readrandom}: present keys, uniformly at random.</li>
  *       <li>{@code readmissing}: absent keys that fall inside the key range.</li>
  *       <li>{@code readhot}: 90% of reads go to 1% of the keys.</li>
  *       <li>{@code scan100}: read 100 consecutive entries from a random start.</li>
+ *       <li>{@code overwrite}: puts of random present keys, with {@code --sync}; this is the workload
+ *           where compaction styles differ in space amplification, since every put shadows an
+ *           older version.</li>
  *     </ul></li>
  * </ul>
+ *
+ * <p>Write amplification is measured over the timed phase; space amplification is a full merge of the
+ * tables right after it (see {@link SpaceUsage}).
  *
  * Keys are {@code k%015d} of even numbers; absent keys use odd numbers, so they sort between present
  * ones. Per-thread latency histograms are merged at the end. Results are printed and, with
@@ -64,7 +73,7 @@ public final class DbBench {
     private static final String CSV_HEADER = "timestamp,store,workload,sync,threads,num,value_size,bloom_bits,cache_mb,"
             + "block_size,restart_interval,seconds,ops_per_sec,p50_us,p99_us,p999_us,max_us,wal_records,wal_syncs,"
             + "writes_per_sync,block_reads_per_op,cache_hit_pct,bloom_negatives_per_op,table_bytes,write_amp,write_amp_no_wal,"
-            + "space_amp";
+            + "space_amp,compaction,bloom_checks_per_op";
 
     /**
      * One benchmark configuration.
@@ -79,23 +88,28 @@ public final class DbBench {
      * @param cacheMb block cache size in MiB; 0 disables the cache
      * @param blockSize table block size in bytes
      * @param restartInterval keys between restart points
+     * @param compaction the compaction style
      * @param baseDir directory under which fresh store directories are created
      */
     record Config(String workload, String sync, int threads, long num, long reads, int valueSize, int bloomBits,
-                  int cacheMb, int blockSize, int restartInterval, Path baseDir) {
+                  int cacheMb, int blockSize, int restartInterval, CompactionStyle compaction, Path baseDir) {
 
         Options options(SyncPolicy policy) {
             return Options.defaults().toBuilder().syncPolicy(policy).bloomBitsPerKey(bloomBits)
                     .blockCacheBytes((long) cacheMb << 20).blockSize(blockSize).blockRestartInterval(restartInterval)
-                    .build();
+                    .compactionStyle(compaction).build();
         }
 
         boolean isRead() {
-            return !workload.startsWith("fill");
+            return !workload.startsWith("fill") && !isOverwrite();
+        }
+
+        boolean isOverwrite() {
+            return workload.equals("overwrite");
         }
 
         long ops() {
-            return isRead() ? reads : num;
+            return isRead() || isOverwrite() ? reads : num;
         }
     }
 
@@ -173,9 +187,12 @@ public final class DbBench {
                         for (String blockSize : list(flags, "block-size", "4096")) {
                             for (String restart : list(flags, "restart-interval", "16")) {
                                 for (String threads : list(flags, "threads", "1")) {
-                                    configs.add(new Config(workload, sync, Integer.parseInt(threads), num, reads, valueSize,
-                                            Integer.parseInt(bloom), Integer.parseInt(cache), Integer.parseInt(blockSize),
-                                            Integer.parseInt(restart), baseDir));
+                                    for (String style : list(flags, "compaction", "leveled")) {
+                                        configs.add(new Config(workload, sync, Integer.parseInt(threads), num, reads,
+                                                valueSize, Integer.parseInt(bloom), Integer.parseInt(cache),
+                                                Integer.parseInt(blockSize), Integer.parseInt(restart),
+                                                CompactionStyle.valueOf(style.toUpperCase(Locale.ROOT)), baseDir));
+                                    }
                                 }
                             }
                         }
@@ -195,7 +212,7 @@ public final class DbBench {
     static Result run(Config config) throws Exception {
         Path dir = config.baseDir().resolve("run-" + System.nanoTime());
         try {
-            return config.isRead() ? runRead(config, dir) : runFill(config, dir);
+            return config.isOverwrite() ? runOverwrite(config, dir) : config.isRead() ? runRead(config, dir) : runFill(config, dir);
         } finally {
             deleteRecursively(dir);
         }
@@ -225,6 +242,29 @@ public final class DbBench {
         }
         Operation op = readOperation(config);
         try (LsmStore store = LsmStore.open(dir, config.options(SyncPolicy.NONE))) {
+            store.awaitBackgroundIdleForTesting();
+            measure(store, config.threads(), Math.max(config.threads(), config.reads() / 10), op);
+            Map<String, Long> before = store.stats().snapshot();
+            Measured m = measure(store, config.threads(), config.reads(), op);
+            Map<String, Long> stats = delta(before, store.stats().snapshot());
+            return new Result(config, m.seconds, m.latency, stats, tableBytes(dir), store.spaceUsage());
+        }
+    }
+
+    /** Untimed fill, reopen, settle, warm-up, then measured overwrites of present keys. */
+    private static Result runOverwrite(Config config, Path dir) throws Exception {
+        try (LsmStore store = LsmStore.open(dir, config.options(SyncPolicy.NONE))) {
+            fillInRandomOrder(store, config.num(), config.valueSize());
+        }
+        long n = config.num();
+        int valueSize = config.valueSize();
+        Operation op = (store, random, i) -> {
+            byte[] value = new byte[valueSize];
+            random.nextBytes(value);
+            store.put(key(2 * random.nextLong(n)), value);
+        };
+        try (LsmStore store = LsmStore.open(dir, config.options(syncPolicy(config.sync())))) {
+            store.awaitBackgroundIdleForTesting();
             measure(store, config.threads(), Math.max(config.threads(), config.reads() / 10), op);
             Map<String, Long> before = store.stats().snapshot();
             Measured m = measure(store, config.threads(), config.reads(), op);
@@ -254,7 +294,7 @@ public final class DbBench {
                 store.get(key(2 * index));
             };
             case "scan100" -> (store, random, i) -> {
-                // Bounded by the 101st key: until Phase 5, a scan copies its whole range up front.
+                // Bounded by the 101st key, as in Phase 4, so results stay comparable.
                 long start = random.nextLong(Math.max(1, n - 100));
                 try (KvIterator it = store.scan(key(2 * start), key(2 * (start + 100)))) {
                     while (it.hasNext()) {
@@ -263,7 +303,7 @@ public final class DbBench {
                 }
             };
             default -> throw new IllegalArgumentException("unknown workload " + config.workload()
-                    + " (fillrandom, readrandom, readmissing, readhot, scan100)");
+                    + " (fillrandom, readrandom, readmissing, readhot, scan100, overwrite)");
         };
     }
 
@@ -357,18 +397,18 @@ public final class DbBench {
     private static String describe(Result r) {
         Config c = r.config();
         String io = c.isRead()
-                ? "  %.2f block reads/op, cache hit %.1f%%, %.2f bloom negatives/op".formatted(
-                        r.perOp("block_reads"), r.cacheHitPercent(), r.perOp("bloom_negatives"))
+                ? "  %.2f block reads/op, cache hit %.1f%%, %.2f tables probed/op, %.2f bloom negatives/op".formatted(
+                        r.perOp("block_reads"), r.cacheHitPercent(), r.perOp("bloom_checks"), r.perOp("bloom_negatives"))
                 : ("  (%s writes/fsync)  write amp %.2f (%.2f without the log)  stalls %.2f s: %d slowdowns,"
                         + " %d memtable, %d level-0").formatted(
                         r.stats().getOrDefault("wal_syncs", 0L) == 0 ? "no"
-                                : "%.1f".formatted((double) c.num() / r.stats().get("wal_syncs")),
+                                : "%.1f".formatted((double) c.ops() / r.stats().get("wal_syncs")),
                         r.writeAmplification(true), r.writeAmplification(false),
                         r.stats().getOrDefault("stall_micros", 0L) / 1e6, r.stats().getOrDefault("slowdown_stalls", 0L),
                         r.stats().getOrDefault("memtable_stalls", 0L), r.stats().getOrDefault("level0_stalls", 0L));
-        return ("%-11s sync=%-5s threads=%-2d num=%d bloom=%d cache=%dMB block=%d restart=%d : %,10.0f ops/s"
+        return ("%-11s %-9s sync=%-5s threads=%-2d num=%d bloom=%d cache=%dMB block=%d restart=%d : %,10.0f ops/s"
                 + "  p50 %7.1f us  p99 %7.1f us  p99.9 %8.1f us%s  tables %,d B, space amp %.2f").formatted(
-                c.workload(), c.sync(), c.threads(), c.num(), c.bloomBits(), c.cacheMb(), c.blockSize(),
+                c.workload(), c.compaction().name().toLowerCase(Locale.ROOT), c.sync(), c.threads(), c.num(), c.bloomBits(), c.cacheMb(), c.blockSize(),
                 c.restartInterval(), r.opsPerSecond(), r.micros(50), r.micros(99), r.micros(99.9), io, r.tableBytes(),
                 r.space().amplification());
     }
@@ -390,14 +430,16 @@ public final class DbBench {
                 "%.1f".formatted(r.micros(50)), "%.1f".formatted(r.micros(99)), "%.1f".formatted(r.micros(99.9)),
                 "%.1f".formatted(r.latencyNanos().getMaxValue() / 1_000.0),
                 Long.toString(r.stats().getOrDefault("wal_records", 0L)), Long.toString(walSyncs),
-                walSyncs == 0 || c.isRead() ? "" : "%.1f".formatted((double) c.num() / walSyncs),
+                walSyncs == 0 || c.isRead() ? "" : "%.1f".formatted((double) c.ops() / walSyncs),
                 c.isRead() ? "%.3f".formatted(r.perOp("block_reads")) : "",
                 c.isRead() && !Double.isNaN(r.cacheHitPercent()) ? "%.1f".formatted(r.cacheHitPercent()) : "",
                 c.isRead() ? "%.3f".formatted(r.perOp("bloom_negatives")) : "",
                 Long.toString(r.tableBytes()),
                 c.isRead() ? "" : "%.3f".formatted(r.writeAmplification(true)),
                 c.isRead() ? "" : "%.3f".formatted(r.writeAmplification(false)),
-                "%.3f".formatted(r.space().amplification())));
+                "%.3f".formatted(r.space().amplification()),
+                c.compaction().name().toLowerCase(Locale.ROOT),
+                c.isRead() ? "%.3f".formatted(r.perOp("bloom_checks")) : ""));
         csv.append('\n');
         Files.writeString(out, csv, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
     }

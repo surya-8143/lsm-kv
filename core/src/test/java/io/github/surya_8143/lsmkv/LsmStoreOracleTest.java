@@ -45,26 +45,31 @@ class LsmStoreOracleTest {
     }
 
     /**
-     * Every combination of Bloom filters on/off, block cache on/off, restart interval 1/16 and two
-     * tree shapes: {@code forTesting()} sizes, and a "tiny tree" (2 KiB memtables and tables, a 4 KiB
+     * Every combination of Bloom filters on/off, block cache on/off, restart interval 1/16 and three
+     * tree shapes: {@code forTesting()} sizes; a "tiny tree" (2 KiB memtables and tables, a 4 KiB
      * level 1 doubling per level, level-0 triggers 2/3/4) in which a sequence's few dozen KB spread
-     * over several levels and writes hit every kind of stall. Each sequence draws one configuration,
-     * so all sixteen are covered every build. fsync doesn't change what a live or cleanly reopened
-     * store returns, so both the log policy and the env skip it here, for speed; durability has its own tests.
+     * over several levels and writes hit every kind of stall; and the same tiny sizes with universal
+     * compaction, so runs are merged (and the slowdown fallback taken) every few writes. Each sequence
+     * draws one configuration, so all 24 are covered every build. fsync doesn't change what a live or
+     * cleanly reopened store returns, so both the log policy and the env skip it here, for speed;
+     * durability has its own tests.
      */
     @Provide
     Arbitrary<Options> configurations() {
         List<Options> all = new ArrayList<>();
-        for (boolean tinyTree : new boolean[] {false, true}) {
+        for (String shape : new String[] {"testing", "tiny", "universal"}) {
             for (int bloomBits : new int[] {0, 10}) {
                 for (long cacheBytes : new long[] {0, 64 * 1024}) {
                     for (int restartInterval : new int[] {1, 16}) {
                         Options.Builder b = Options.forTesting().toBuilder().syncPolicy(SyncPolicy.NONE).env(NoSyncEnv.INSTANCE)
                                 .bloomBitsPerKey(bloomBits).blockCacheBytes(cacheBytes)
                                 .blockRestartInterval(restartInterval);
-                        if (tinyTree) {
+                        if (!shape.equals("testing")) {
                             b.memtableSize(2 * 1024).targetFileSize(2 * 1024).level1MaxBytes(4 * 1024)
                                     .levelMultiplier(2).l0CompactionTrigger(2).l0SlowdownTrigger(3).l0StopTrigger(4);
+                        }
+                        if (shape.equals("universal")) {
+                            b.compactionStyle(CompactionStyle.UNIVERSAL);
                         }
                         all.add(b.build());
                     }

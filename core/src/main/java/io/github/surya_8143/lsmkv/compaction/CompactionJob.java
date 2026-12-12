@@ -30,6 +30,7 @@ import java.util.function.BooleanSupplier;
  * for each entry of MergingIterator(sources):     // one per key, the newest version wins
  *     drop it if it is a tombstone and no deeper level can hold the key
  *     otherwise append it to the current output, starting a new one at targetFileSize
+ *         (leveled only: a universal run stays one table)
  * crash point compaction.after-outputs
  * logAndApply(delete inputs, add outputs, compact pointer)   // the commit point
  * crash point compaction.after-manifest
@@ -100,7 +101,7 @@ public final class CompactionJob {
         for (FileMeta f : outputs) {
             written += f.size();
         }
-        stats.recordCompaction(c.level(), c.inputBytes(), c.nextInputBytes(), written);
+        stats.recordCompaction(c.level(), c.outputLevel(), c.inputBytes(), c.nextInputBytes(), written);
         LOG.log(Level.DEBUG, "{0} wrote {1} tables, {2} bytes", c, outputs.size(), written);
     }
 
@@ -134,7 +135,7 @@ public final class CompactionJob {
                     builder = TableBuilder.create(env, FileNames.tableFile(dir, number), number, options);
                 }
                 builder.add(merged.key(), value);
-                if (builder.estimatedSize() >= options.targetFileSize()) {
+                if (c.splitsOutputs() && builder.estimatedSize() >= options.targetFileSize()) {
                     outputs.add(builder.finish());
                     builder = null;
                 }

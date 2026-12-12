@@ -22,6 +22,7 @@ import java.util.Objects;
  * @param level1MaxBytes size budget of level 1
  * @param levelMultiplier each level's budget is this many times the previous level's
  * @param maxLevels number of levels, L0 included
+ * @param compactionStyle leveled (the default) or universal; see {@link CompactionStyle}
  * @param bloomBitsPerKey Bloom filter bits per key; 0 disables filters
  * @param blockCacheBytes capacity of the shared block cache; 0 disables it
  * @param maxKeySize largest accepted key
@@ -41,6 +42,7 @@ public record Options(
         long level1MaxBytes,
         int levelMultiplier,
         int maxLevels,
+        CompactionStyle compactionStyle,
         int bloomBitsPerKey,
         long blockCacheBytes,
         int maxKeySize,
@@ -76,6 +78,7 @@ public record Options(
         check(levelMultiplier >= 2, "levelMultiplier must be >= 2, got %d", levelMultiplier);
         check(maxLevels >= 2 && maxLevels <= MAX_LEVELS_LIMIT,
                 "maxLevels must be in [2, %d], got %d", MAX_LEVELS_LIMIT, maxLevels);
+        Objects.requireNonNull(compactionStyle, "compactionStyle");
         check(bloomBitsPerKey >= 0 && bloomBitsPerKey <= 64, "bloomBitsPerKey must be in [0, 64], got %d", bloomBitsPerKey);
         check(blockCacheBytes >= 0, "blockCacheBytes must be >= 0, got %d", blockCacheBytes);
         check(maxKeySize >= 1 && maxKeySize <= KEY_SIZE_LIMIT,
@@ -138,6 +141,7 @@ public record Options(
         private long level1MaxBytes = 10 * MIB;
         private int levelMultiplier = 10;
         private int maxLevels = 7;
+        private CompactionStyle compactionStyle = CompactionStyle.LEVELED;
         private int bloomBitsPerKey = 10;
         private long blockCacheBytes = 64 * MIB;
         private int maxKeySize = 16 * KIB;
@@ -159,6 +163,7 @@ public record Options(
             level1MaxBytes = o.level1MaxBytes;
             levelMultiplier = o.levelMultiplier;
             maxLevels = o.maxLevels;
+            compactionStyle = o.compactionStyle;
             bloomBitsPerKey = o.bloomBitsPerKey;
             blockCacheBytes = o.blockCacheBytes;
             maxKeySize = o.maxKeySize;
@@ -228,6 +233,12 @@ public record Options(
             return this;
         }
 
+        /** Sets {@link Options#compactionStyle()}. */
+        public Builder compactionStyle(CompactionStyle style) {
+            compactionStyle = style;
+            return this;
+        }
+
         /** Sets {@link Options#bloomBitsPerKey()}; 0 disables Bloom filters. */
         public Builder bloomBitsPerKey(int bits) {
             bloomBitsPerKey = bits;
@@ -278,7 +289,7 @@ public record Options(
         public Options build() {
             return new Options(memtableSize, blockSize, blockRestartInterval, targetFileSize,
                     l0CompactionTrigger, l0SlowdownTrigger, l0StopTrigger, level1MaxBytes, levelMultiplier,
-                    maxLevels, bloomBitsPerKey, blockCacheBytes, maxKeySize, maxValueSize, paranoidChecks,
+                    maxLevels, compactionStyle, bloomBitsPerKey, blockCacheBytes, maxKeySize, maxValueSize, paranoidChecks,
                     syncPolicy, env);
         }
     }

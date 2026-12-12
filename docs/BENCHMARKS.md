@@ -222,3 +222,44 @@ The loser tree makes exactly log₂k comparisons per advance against about 1.9 �
 | `1a253dc` (background flush) | 77,868 / 78,009 |
 
 Phase 3's own code ran at a fifth of its recorded speed: the laptop was on battery (`Win32_Battery` status "discharging") with 71% CPU load from other applications. Throughput comparisons wait for Phase 6, which reruns everything on AC power with medians of three runs.
+
+## Leveled vs universal compaction (Phase 5.6)
+
+`CompactionComparison` (in `bench`) runs the same workload under both styles in one JVM and counts bytes and table probes, not time, so its numbers don't depend on the machine's speed. Default options (4 MiB memtable and tables, level-0 trigger 4, 10 MiB L1 growing 10× per level), `--sync none`, 16-byte keys, 100-byte values, no block cache.
+
+1. Fill N keys in random order and wait for background work.
+2. Overwrite random keys, sampling space amplification (a full merge of the tables) after each chunk, without waiting for compaction, so samples land at random points between merges.
+3. Write amplification over the overwrites only, without the log (the log costs the same for both styles).
+4. Flush, settle, measure space amplification again ("settled"), then 100k lookups of present keys: Bloom-filter checks ("tables probed") and data blocks read per lookup.
+
+```
+java -cp bench/target/bench.jar io.github.surya_8143.lsmkv.bench.CompactionComparison \
+     --num 1000000 --overwrites 2000000 --samples 10 --gets 100000 --dir bench-data
+```
+
+| Keys / overwrites | Style | Write amp | Space amp mean / max / settled | Tables probed / get | Blocks / get | Shape after settling |
+|---|---|---|---|---|---|---|
+| 1M / 2M (116 MB live) | leveled | **7.22** | **1.11** / 1.13 / 1.05 | **1.61** | 1.01 | L1 5 files 10.0 MB, L2 50 files 104.0 MB, L3 4 files 7.3 MB |
+| 1M / 2M | universal | **3.74** | **1.35** / 1.88 / 1.17 | **3.66** | 1.02 | L0 4 runs 135.9 MB |
+| 200k / 1M (23 MB live) | leveled | 2.94 | 1.52 / 1.81 / 1.60 | 3.70 | 1.02 | L0 3, L1 5 (9.3 MB), L2 11 (21.8 MB) |
+| 200k / 1M | universal | 2.46 | 1.62 / 2.24 / 1.72 | 3.01 | 1.02 | L0 4 runs 40.0 MB |
+
+`DbBench fillrandom` of 1M keys (`--compaction leveled,universal`), measured over the fill itself:
+
+| Style | Write amp (without the log) | Space amp | Table bytes | ops/s (on battery, see Phase 5.5) |
+|---|---|---|---|---|
+| leveled | 6.23 (5.10) | 1.04 | 118.5 MB | 35,601 |
+| universal | 4.61 (3.48) | 1.04 | 120.5 MB | 54,408 |
+
+**Interpretation.**
+- **This is the RUM trade-off.** At 1M keys, universal compaction halves write amplification (3.74 vs 7.22) and pays for it twice. It uses more space, 1.35× on average and up to 1.88× just before a big merge, against leveled's steady 1.11×. Every lookup also checks more tables, 3.66 Bloom filters against 1.61. Leveled compaction keeps every level beyond L0 as one sorted run, so a lookup checks at most one table per level, and at most ~10% of the data is shadowed. In exchange, each byte is rewritten about once per level, merged with the overlapping part of a level 10× its size. Universal compaction only merges runs of similar size, so a byte is rewritten about once each time the run holding it doubles. That is at most log₂(data / memtable) ≈ 5 times here, with no 10× fan-out. The cost is that overwritten versions survive until the runs holding them meet.
+- **Blocks read per lookup is ~1.0 for both.** The extra tables universal compaction leaves behind are rejected by their Bloom filters (1% false positives at 10 bits per key), so in practice its read penalty is CPU (hashing and filter probes), not I/O. Scans can't use Bloom filters: a range scan merges every run, so they pay the full price.
+- **Space amplification swings under universal compaction.** The mean (1.35) and the settled value (1.17) understate the peak (1.88). A merge's output also coexists on disk with its inputs until they're deleted, so the transient disk peak of a full merge is about 2× the data. That is why RocksDB documents universal compaction as needing up to twice the space.
+- **The small run shows leveled compaction's fixed level sizes.** With 23 MB live and a 10 MiB L1, the last level is only about twice the size of the level above it, not 10×, so up to half the data can be stale copies (mean 1.52). Leveled's ~1.11 bound needs the last level to be the largest by the full multiplier. RocksDB's `level_compaction_dynamic_level_bytes` sizes levels from the bottom up for this reason. Here, universal's write-amp advantage also shrinks to 16%, because leveled has only two levels to rewrite through.
+- **The fill throughput difference (54k vs 36k ops/s) is in the expected direction** (less compaction I/O competing with the writer), but this session ran on battery with other load (see Phase 5.5), so it's indicative only. The byte and probe counts above are exact.
+
+Implementation notes (deviations from the plan's sketch, details in `CompactionPicker` and `Compaction`):
+- All runs live on level 0, newest first by file number. A merge's output takes the window's place, which is always the newest end, so file-number order stays age order.
+- Outputs are not split by `targetFileSize`: a run is one table. Splitting a run would only add per-file overhead, because universal compaction never merges part of a run.
+- If no window satisfies the size ratio and level 0 has reached `l0SlowdownTrigger`, the newest `runs - trigger + 2` runs are merged anyway, like RocksDB's fallback that reduces the number of sorted runs. Without it, a long tail of runs where each is much larger than all newer ones combined would stall writers at the stop trigger forever.
+- Tombstones are dropped only when the window includes the oldest run (and, as always, no deeper level could hold the key).
