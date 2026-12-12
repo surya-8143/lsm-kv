@@ -261,10 +261,15 @@
 
   <profiles>
     <profile>
-      <!-- Nightly: stress-tagged tests plus the normal suite, with much larger iteration counts. -->
+      <!-- Nightly: stress-tagged tests plus the normal suite, with much larger iteration counts.
+           The per-test timeout grows to match: 500 crash rounds or a 300 s stress run take longer
+           than the 5-minute default. -Dstress.oracle.tries=<n> overrides the oracle's tries (the
+           Windows runner does 10,000: its file creation is ~12x slower than Linux's, and 50,000
+           would not fit the job's time limit). -->
       <id>stress</id>
       <properties>
         <test.excludedGroups />
+        <stress.oracle.tries>50000</stress.oracle.tries>
       </properties>
       <build>
         <pluginManagement>
@@ -274,7 +279,8 @@
               <artifactId>maven-surefire-plugin</artifactId>
               <configuration>
                 <systemPropertyVariables>
-                  <jqwik.tries.default>50000</jqwik.tries.default>
+                  <jqwik.tries.default>${stress.oracle.tries}</jqwik.tries.default>
+                  <junit.jupiter.execution.timeout.default>90 m</junit.jupiter.execution.timeout.default>
                   <lsmkv.crash.runs>500</lsmkv.crash.runs>
                   <lsmkv.raft.seeds>10000</lsmkv.raft.seeds>
                   <lsmkv.stress.seconds>300</lsmkv.stress.seconds>
@@ -286,7 +292,8 @@
               <artifactId>maven-failsafe-plugin</artifactId>
               <configuration>
                 <systemPropertyVariables>
-                  <jqwik.tries.default>50000</jqwik.tries.default>
+                  <jqwik.tries.default>${stress.oracle.tries}</jqwik.tries.default>
+                  <junit.jupiter.execution.timeout.default>90 m</junit.jupiter.execution.timeout.default>
                   <lsmkv.crash.runs>500</lsmkv.crash.runs>
                   <lsmkv.raft.seeds>10000</lsmkv.raft.seeds>
                   <lsmkv.stress.seconds>300</lsmkv.stress.seconds>

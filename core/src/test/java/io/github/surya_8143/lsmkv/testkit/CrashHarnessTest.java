@@ -5,8 +5,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.surya_8143.lsmkv.LsmStore;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -15,6 +21,34 @@ class CrashHarnessTest {
 
     @TempDir
     Path dir;
+
+    /**
+     * The harness learns what was acknowledged from the lines a writer printed before it was killed,
+     * and may not have read them all yet when the kill happens. On Linux,
+     * {@link Process#destroyForcibly()} also closes the pipe from the child, so unread lines are lost,
+     * the harness believes fewer writes were acknowledged, and a correct store fails "at most one
+     * unacknowledged write" (a nightly failure on ubuntu-latest). {@link ChildJvm#kill} must leave
+     * every printed line readable.
+     */
+    @Test
+    void aKilledChildsOutputCanStillBeReadInFull() throws Exception {
+        Path printed = dir.resolve("printed");
+        Process child = ChildJvm.start(PrintThenWaitMain.class, printed.toString(), "300"); // ~2.6 KB: fits any pipe buffer unread
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (!Files.exists(printed)) {
+            assertThat(child.isAlive()).as("child still running").isTrue();
+            assertThat(System.nanoTime()).as("child printed in time").isLessThan(deadline);
+            Thread.sleep(10);
+        }
+
+        ChildJvm.kill(child);
+        assertThat(child.waitFor(30, TimeUnit.SECONDS)).isTrue();
+
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(child.getInputStream(), StandardCharsets.UTF_8))) {
+            List<String> lines = in.lines().toList();
+            assertThat(lines).hasSize(300).startsWith("line 0").endsWith("line 299");
+        }
+    }
 
     @Test
     void acceptsAPrefixCoveringEveryAcknowledgedWrite() throws Exception {

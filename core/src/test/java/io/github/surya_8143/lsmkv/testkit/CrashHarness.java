@@ -26,11 +26,14 @@ import java.util.SplittableRandom;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Runs {@link CrashWriterMain} in a child JVM, crashes it, and checks what survived.
  *
- * <p>A round either kills the child with {@link Process#destroyForcibly()} (SIGKILL on Linux,
+ * <p>A round either kills the child with {@link ChildJvm#kill} (SIGKILL on Linux,
  * {@code TerminateProcess} on Windows) 50-800 ms after it is ready, or starts it with a named crash
  * point that halts it at an exact place in the write path. A MANIFEST crash point may also fire
  * during the child's own recovery, before it acknowledges anything; that tests that an interrupted
@@ -47,6 +50,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * correct, but not that data was fsynced: see {@link FaultInjectionEnv} for power loss.
  */
 public final class CrashHarness {
+
+    private static final Pattern ACK = Pattern.compile("ACK (\\d+)");
 
     /**
      * What one round did.
@@ -83,24 +88,38 @@ public final class CrashHarness {
             jvmOptions.add("-Dlsmkv.crashpoint.skip=" + skip);
         }
 
-        Process child = ChildJvm.start(jvmOptions, CrashWriterMain.class, dir.toString(), Long.toString(first));
+        // stderr gets its own pipe: the store's log lines must never interleave with ACK lines.
+        Process child = new ProcessBuilder(ChildJvm.command(jvmOptions, CrashWriterMain.class, dir.toString(),
+                Long.toString(first))).start();
         AtomicLong lastAck = new AtomicLong(first - 1);
         CountDownLatch ready = new CountDownLatch(1);
         StringBuffer otherOutput = new StringBuffer();
+        AtomicReference<Exception> readerFailure = new AtomicReference<>();
         Thread reader = Thread.ofPlatform().daemon().start(() -> {
             try (BufferedReader in = new BufferedReader(
                     new InputStreamReader(child.getInputStream(), StandardCharsets.UTF_8))) {
                 for (String line; (line = in.readLine()) != null; ) {
+                    Matcher ack = ACK.matcher(line);
                     if (line.equals("READY")) {
                         ready.countDown();
-                    } else if (line.startsWith("ACK ")) {
-                        lastAck.set(Long.parseLong(line.substring(4)));
+                    } else if (ack.matches()) {
+                        lastAck.set(Long.parseLong(ack.group(1)));
                     } else {
                         otherOutput.append(line).append('\n');
                     }
                 }
             } catch (Exception e) {
-                otherOutput.append("output reader failed: ").append(e).append('\n');
+                readerFailure.set(e);
+            }
+        });
+        Thread errors = Thread.ofPlatform().daemon().start(() -> {
+            try (BufferedReader in = new BufferedReader(
+                    new InputStreamReader(child.getErrorStream(), StandardCharsets.UTF_8))) {
+                for (String line; (line = in.readLine()) != null; ) {
+                    otherOutput.append("[stderr] ").append(line).append('\n');
+                }
+            } catch (Exception e) {
+                otherOutput.append("[stderr] reader failed: ").append(e).append('\n');
             }
         });
 
@@ -109,7 +128,7 @@ public final class CrashHarness {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (!ready.await(50, TimeUnit.MILLISECONDS) && child.isAlive()) {
             if (System.nanoTime() > deadline) {
-                child.destroyForcibly();
+                ChildJvm.kill(child);
                 throw new AssertionError("writer never became ready; output:\n" + otherOutput);
             }
         }
@@ -120,20 +139,34 @@ public final class CrashHarness {
         }
         if (crashPoint == null) {
             Thread.sleep(killDelayMs);
-            child.destroyForcibly();
+            ChildJvm.kill(child);
         }
         if (!child.waitFor(2, TimeUnit.MINUTES)) {
-            child.destroyForcibly();
+            ChildJvm.kill(child);
             throw new AssertionError("writer did not stop; output:\n" + otherOutput);
         }
+        // Every ACK the child printed must be read before lastAck means anything.
         reader.join(TimeUnit.SECONDS.toMillis(30));
+        errors.join(TimeUnit.SECONDS.toMillis(30));
+        if (reader.isAlive() || readerFailure.get() != null) {
+            throw new AssertionError("lost the writer's output (reader %s); output:%n%s"
+                    .formatted(reader.isAlive() ? "still running" : "failed", otherOutput), readerFailure.get());
+        }
         int exitCode = child.exitValue();
+        String round = "round from %d, %s, exit %d, last ACK %d".formatted(first,
+                crashPoint == null ? "killed after " + killDelayMs + " ms" : crashPoint + " after " + skip + " skips",
+                exitCode, lastAck.get());
         if (crashPoint != null) {
             assertThat(exitCode).as("writer should halt at %s; output:%n%s", crashPoint, otherOutput)
                     .isEqualTo(CrashPoints.EXIT_CODE);
         }
 
-        long recovered = verify(dir, lastAck.get());
+        long recovered;
+        try {
+            recovered = verify(dir, lastAck.get());
+        } catch (AssertionError e) {
+            throw new AssertionError(round + ": " + e.getMessage() + "\nwriter output:\n" + otherOutput, e);
+        }
         return new Round(crashPoint, exitCode, lastAck.get(), recovered);
     }
 

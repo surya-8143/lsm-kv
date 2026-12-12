@@ -20,6 +20,11 @@ public final class ChildJvm {
 
     /** Like {@link #start(Class, String...)}, with extra JVM options such as {@code -Dname=value}. */
     public static Process start(List<String> jvmOptions, Class<?> main, String... args) throws IOException {
+        return new ProcessBuilder(command(jvmOptions, main, args)).redirectErrorStream(true).start();
+    }
+
+    /** The command line that runs {@code main} in a new JVM, for callers that set up the process themselves. */
+    public static List<String> command(List<String> jvmOptions, Class<?> main, String... args) {
         List<String> command = new ArrayList<>();
         command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
         command.add("-Xmx256m");
@@ -28,6 +33,15 @@ public final class ChildJvm {
         command.add(System.getProperty("java.class.path"));
         command.add(main.getName());
         command.addAll(List.of(args));
-        return new ProcessBuilder(command).redirectErrorStream(true).start();
+        return command;
+    }
+
+    /**
+     * Kills {@code process} like {@code kill -9}, leaving its output readable. Use this rather than
+     * {@link Process#destroyForcibly()}, which on Linux also closes the pipes from the child, so a
+     * reader that is behind loses the last lines the child printed before it died.
+     */
+    public static void kill(Process process) {
+        process.toHandle().destroyForcibly();
     }
 }

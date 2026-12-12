@@ -5,7 +5,7 @@
 | Kind | What it proves | Where | Per build | Nightly |
 |---|---|---|---|---|
 | Unit | Each component in isolation | `*Test` next to each package | always | always |
-| Model-based | The store behaves exactly like a `TreeMap` through flushes, compactions and reopens, under 24 configurations (Bloom on/off × cache on/off × restart interval 1/16 × three tree shapes, one of them universal compaction) | `LsmStoreOracleTest`, `testkit/OracleModel` | 1,000 sequences | 50,000 |
+| Model-based | The store behaves exactly like a `TreeMap` through flushes, compactions and reopens, under 24 configurations (Bloom on/off × cache on/off × restart interval 1/16 × three tree shapes, one of them universal compaction) | `LsmStoreOracleTest`, `testkit/OracleModel` | 1,000 sequences | 50,000 (10,000 on the Windows runner) |
 | Layout invariants | Every MANIFEST the store commits lists each table once, keeps L0 newest first and deeper levels sorted and disjoint, and names only tables that exist with the recorded size; no listed table is ever deleted | `testkit/InvariantChecker` (in the oracle, stress and compaction tests) | always | always |
 | Compaction | The newest value wins across levels; tombstones shadow until a base-level compaction drops both; trivial moves; the compact pointer rotates; deleting everything leaves no tables (both styles); the picker's scores and universal windows | `CompactionTest`, `UniversalCompactionTest`, `TombstoneGcTest`, `CompactionPickerTest` | always | always |
 | Concurrency | 8 writers, 8 readers and 2 scanners during constant flushes and compactions: no value goes backwards, no completed write is missed, scans stay sorted, and the final state survives a reopen; the lock-free skip list publishes nodes safely | `ConcurrencyStressTest` (both styles), `SkipListConcurrencyTest`, `testkit/IteratorLeakCheck` (every test) | 10 s per style | 300 s per style |
@@ -52,7 +52,9 @@ The harness then reopens the directory and checks:
 - the keys present form a gap-free prefix;
 - at most the one in-flight write appears beyond the last acknowledgement.
 
-`CrashHarnessTest` proves the verifier rejects lost, wrong, missing and phantom keys. Replay a failure with `-Dlsmkv.crash.seed=<seed>`, which is printed at the start of each run.
+`CrashHarnessTest` proves the verifier rejects lost, wrong, missing and phantom keys.
+
+**Reading the child's output reliably.** The harness knows what was acknowledged only from the `ACK` lines it has read, and at the moment of a kill it may be a line or two behind. On Linux, `Process.destroyForcibly()` also closes the pipe from the child, so those unread lines are lost. The harness then believes fewer writes were acknowledged, and a correct store fails "at most one unacknowledged write". That happened once in 500 nightly rounds on `ubuntu-latest`. Kills therefore go through `ChildJvm.kill` (`ProcessHandle.destroyForcibly()`, which leaves the pipe open), and `CrashHarnessTest.aKilledChildsOutputCanStillBeReadInFull` guards it. The child's stderr now has its own pipe, so a log line can't interleave with an `ACK`. The harness also fails loudly, with the round's details, if its reader didn't finish. Replay a failure with `-Dlsmkv.crash.seed=<seed>`, which is printed at the start of each run.
 
 The writer uses a 4 KiB memtable, so it flushes every few writes and compacts every dozen or so, and kills land mid-flush and mid-compaction too. The crash points are:
 - `wal.after-append`, `wal.after-sync`;
