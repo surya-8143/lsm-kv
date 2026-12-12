@@ -29,9 +29,16 @@ import java.util.Optional;
  * </pre>
  *
  * <p><strong>Atomic replacement.</strong> {@link #write} writes {@code MANIFEST.tmp}, fsyncs it,
- * renames it over {@code MANIFEST} (an atomic rename) and fsyncs the directory. A crash before the
- * rename leaves the old MANIFEST in effect plus a stray temp file, which recovery deletes; a crash
- * after it leaves the new one. Readers never see a half-written MANIFEST.
+ * fsyncs the directory, renames it over {@code MANIFEST} (an atomic rename) and fsyncs the directory
+ * again. A crash before the rename leaves the old MANIFEST in effect plus a stray temp file, which
+ * recovery deletes; a crash after it leaves the new one. Readers never see a half-written MANIFEST.
+ *
+ * <p>The first directory sync makes the directory entries of every table the new MANIFEST names
+ * (a flush's or compaction's brand-new outputs) durable <em>before</em> the rename can be: fsyncing a
+ * file persists its bytes but not, on Linux, its name. Without it, a power loss right after the
+ * rename could leave a durable MANIFEST naming tables that vanished ({@code PowerLossCompactionTest}).
+ * RocksDB likewise fsyncs the output directory before it commits a flush or compaction. The second
+ * sync makes the rename itself durable before the caller deletes the files it replaced.
  *
  * <p>LevelDB instead appends each edit to a growing manifest log. Rewriting a snapshot is simpler
  * and cheap while the manifest is a few kilobytes, which it is for stores of up to a few thousand
@@ -119,6 +126,7 @@ public final class Manifest {
             file.append(encode(state));
             file.sync();
         }
+        env.syncDir(dir);
         CrashPoints.hit("manifest.after-tmp-write");
         env.rename(tmp, FileNames.manifest(dir));
         env.syncDir(dir);

@@ -45,6 +45,7 @@ public final class FaultInjectionEnv implements Env {
     private boolean failSyncs;
     private boolean poweredOff;
     private long syncCount;
+    private String cutPowerAfterRenameTo;
 
     /** Durability bookkeeping for one file written through this env. */
     private static final class FileState {
@@ -77,6 +78,20 @@ public final class FaultInjectionEnv implements Env {
     public synchronized void heal() {
         writeBudget = Long.MAX_VALUE;
         failSyncs = false;
+    }
+
+    /**
+     * Cuts the power (keeping exactly the synced bytes) the moment a rename onto a file named
+     * {@code fileName} completes, once: e.g. {@code "MANIFEST"} cuts it after a new MANIFEST takes
+     * effect but before the directory sync that follows.
+     */
+    public synchronized void cutPowerAfterRenameTo(String fileName) {
+        cutPowerAfterRenameTo = fileName;
+    }
+
+    /** Returns whether the power is off: after a simulated loss, until the next {@link #lock}. */
+    public synchronized boolean poweredOff() {
+        return poweredOff;
     }
 
     /** Returns how many file syncs have succeeded. */
@@ -176,6 +191,10 @@ public final class FaultInjectionEnv implements Env {
         } else {
             state.creationDurable = true;
             files.put(to, state);
+        }
+        if (to.getFileName().toString().equals(cutPowerAfterRenameTo)) {
+            cutPowerAfterRenameTo = null;
+            simulatePowerLoss(null);
         }
     }
 
