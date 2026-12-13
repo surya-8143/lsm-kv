@@ -11,6 +11,8 @@ import io.github.surya_8143.lsmkv.sstable.TableBuilder;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -112,6 +114,39 @@ class MainTest {
         assertThat(run("dump-sst", dir.resolve("missing.sst").toString())).isEqualTo(1);
         assertThat(stderr()).contains("error");
         assertThat(run("dump-manifest", dir.toString())).as("no MANIFEST yet").isEqualTo(1);
+    }
+
+    @Test
+    void nodeRefusesBadArgumentsBeforeTouchingTheDisk() {
+        String peers = "1=127.0.0.1:7001/6381,2=127.0.0.1:7002/6382";
+        String nodeDir = dir.resolve("n1").toString();
+        assertNodeUsage("needs --id and --peers", "node");
+        assertNodeUsage("needs --id and --peers", "node", "--id", "1");
+        assertNodeUsage("missing a value after --peers", "node", "--id", "1", "--peers");
+        assertNodeUsage("--id needs a number", "node", "--id", "one", "--peers", peers);
+        assertNodeUsage("not in the member list", "node", "--id", "3", "--peers", peers);
+        assertNodeUsage("listed twice", "node", "--id", "1", "--peers", peers + ",1=127.0.0.1:7009/6389");
+        assertNodeUsage("look like", "node", "--id", "1", "--peers", "1=127.0.0.1:7001");
+        assertNodeUsage("--port doesn't apply", "node", "--id", "1", "--peers", peers, "--port", "6380");
+        assertNodeUsage("--fsync doesn't apply", "node", "--id", "1", "--peers", peers, "--fsync", "always");
+        assertNodeUsage("--bogus", "node", "--id", "1", "--peers", peers, "--dir", nodeDir, "--bogus", "x");
+        assertThat(dir.resolve("n1")).doesNotExist();
+    }
+
+    @Test
+    void nodeReportsAPortThatIsTaken() throws IOException {
+        try (ServerSocket taken = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            String peers = "1=127.0.0.1:" + taken.getLocalPort() + "/" + taken.getLocalPort();
+            assertThat(run("node", "--id", "1", "--peers", peers, "--dir", dir.resolve("n1").toString()))
+                    .isEqualTo(1);
+            assertThat(stderr()).contains("error");
+        }
+    }
+
+    private void assertNodeUsage(String message, String... args) {
+        err.reset();
+        assertThat(run(args)).as(String.join(" ", args)).isEqualTo(2);
+        assertThat(stderr()).contains(message).contains("usage");
     }
 
     private int run(String... args) {

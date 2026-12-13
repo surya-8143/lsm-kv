@@ -2,6 +2,8 @@ package io.github.surya_8143.lsmkv.cli;
 
 import io.github.surya_8143.lsmkv.SpaceUsage;
 import io.github.surya_8143.lsmkv.Stats;
+import io.github.surya_8143.lsmkv.cluster.ClusterConfig;
+import io.github.surya_8143.lsmkv.cluster.ClusterNode;
 import io.github.surya_8143.lsmkv.env.FileNames;
 import io.github.surya_8143.lsmkv.env.NioEnv;
 import io.github.surya_8143.lsmkv.memtable.Value;
@@ -36,9 +38,12 @@ import java.util.Locale;
  *   stats &lt;dir&gt;            files, bytes and key range per level, logs, and space amplification
  *   server [flags]         serve a store over the Redis protocol until Ctrl+C:
  *                          --dir data --port 6380 --bind 127.0.0.1 --fsync always|everysec|no --cache-mb 64
+ *   node --id N --peers L  run node N of a replicated cluster until Ctrl+C; L lists every node as
+ *                          id=host:raftPort/clientPort, comma-separated; also --dir (data/nN),
+ *                          --bind (the node's host from L) and --cache-mb
  * </pre>
  *
- * Every command but {@code server} only reads: {@code stats} opens the tables the MANIFEST lists
+ * Every command but {@code server} and {@code node} only reads: {@code stats} opens the tables the MANIFEST lists
  * without opening the store, so it replays no log, writes no MANIFEST, takes no lock and starts no
  * compaction.
  *
@@ -64,6 +69,9 @@ public final class Main {
         if (args.length >= 1 && args[0].equals("server")) {
             return serve(Arrays.copyOfRange(args, 1, args.length), out, err);
         }
+        if (args.length >= 1 && args[0].equals("node")) {
+            return node(Arrays.copyOfRange(args, 1, args.length), out, err);
+        }
         if (args.length != 2) {
             return usage(err);
         }
@@ -87,7 +95,103 @@ public final class Main {
         err.println("usage: lsm-kv dump-sst <file> | dump-manifest <dir> | stats <dir>");
         err.println("       lsm-kv server [--dir data] [--port 6380] [--bind 127.0.0.1] "
                 + "[--fsync always|everysec|no] [--cache-mb 64]");
+        err.println("       lsm-kv node --id 1 --peers 1=127.0.0.1:7001/6381,2=127.0.0.1:7002/6382,3=127.0.0.1:7003/6383 "
+                + "[--dir data/n1] [--bind host] [--cache-mb 64]");
         return 2;
+    }
+
+    /**
+     * Runs one node of a cluster until the process is told to stop or the node fails. Its ports come
+     * from {@code --peers}, and its durability from the Raft log, so {@code --port} and {@code --fsync}
+     * don't apply.
+     */
+    private static int node(String[] flags, PrintStream out, PrintStream err) {
+        ClusterConfig cluster;
+        ServerConfig config;
+        try {
+            Integer id = null;
+            String peers = null;
+            boolean dirGiven = false;
+            boolean bindGiven = false;
+            List<String> serverFlags = new ArrayList<>();
+            for (int i = 0; i < flags.length; i += 2) {
+                if (i + 1 >= flags.length) {
+                    throw new IllegalArgumentException("missing a value after " + flags[i]);
+                }
+                switch (flags[i]) {
+                    case "--id" -> id = parseId(flags[i + 1]);
+                    case "--peers" -> peers = flags[i + 1];
+                    case "--port", "--fsync" -> throw new IllegalArgumentException(flags[i]
+                            + " doesn't apply to a cluster node: its ports come from --peers, its durability from the Raft log");
+                    default -> {
+                        dirGiven |= flags[i].equals("--dir");
+                        bindGiven |= flags[i].equals("--bind");
+                        serverFlags.add(flags[i]);
+                        serverFlags.add(flags[i + 1]);
+                    }
+                }
+            }
+            if (id == null || peers == null) {
+                throw new IllegalArgumentException("node needs --id and --peers");
+            }
+            cluster = ClusterConfig.parse(id, peers);
+            config = ServerConfig.parse(serverFlags.toArray(String[]::new));
+            if (!dirGiven) {
+                config = config.withDir(Path.of("data", "n" + id));
+            }
+            if (!bindGiven) {
+                config = config.withBind(cluster.self().host());
+            }
+        } catch (IllegalArgumentException e) {
+            err.println("error: " + e.getMessage());
+            return usage(err);
+        }
+        ClusterNode node;
+        try {
+            node = ClusterNode.start(cluster, config);
+        } catch (IOException | RuntimeException e) {
+            err.println("error: " + e);
+            return 1;
+        }
+        Thread hook = new Thread(() -> closeQuietly(node, err), "lsmkv-shutdown");
+        Runtime.getRuntime().addShutdownHook(hook);
+        out.printf("lsm-kv node %d serving %s on %s:%d (raft %s:%d, %d nodes); Ctrl+C to stop%n", cluster.id(),
+                config.dir().toAbsolutePath(), config.bind(), node.clientPort(), config.bind(),
+                node.raftAddress().getPort(), cluster.members().size());
+        out.flush();
+        try {
+            node.awaitTermination();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        Throwable failure = node.failure();
+        closeQuietly(node, err);
+        try {
+            Runtime.getRuntime().removeShutdownHook(hook);
+        } catch (IllegalStateException shuttingDown) {
+            // The hook is closing the node.
+        }
+        if (failure != null) {
+            err.println("error: node stopped: " + failure);
+            return 1;
+        }
+        return 0;
+    }
+
+    private static int parseId(String text) {
+        try {
+            return Integer.parseInt(text);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("--id needs a number, not " + text, e);
+        }
+    }
+
+    private static void closeQuietly(ClusterNode node, PrintStream err) {
+        try {
+            node.close();
+        } catch (IOException | RuntimeException e) {
+            err.println("error: closing the node: " + e);
+        }
     }
 
     /**

@@ -116,6 +116,11 @@ public record ServerConfig(Path dir, String bind, int port, Fsync fsync, long ca
         return new ServerConfig(newDir, bind, port, fsync, cacheBytes, outputSoftLimit, outputHardLimit);
     }
 
+    /** Returns a copy with another listen address. */
+    public ServerConfig withBind(String newBind) {
+        return new ServerConfig(dir, newBind, port, fsync, cacheBytes, outputSoftLimit, outputHardLimit);
+    }
+
     /** Returns a copy with another port. */
     public ServerConfig withPort(int newPort) {
         return new ServerConfig(dir, bind, newPort, fsync, cacheBytes, outputSoftLimit, outputHardLimit);

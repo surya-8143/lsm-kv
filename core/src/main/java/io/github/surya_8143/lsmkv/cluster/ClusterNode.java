@@ -159,6 +159,27 @@ public final class ClusterNode implements Closeable {
         return r == null ? null : r.status();
     }
 
+    /**
+     * Blocks until the node stops by itself: its client server or its Raft thread failed. A node
+     * that can't persist or apply its log must not linger half-alive, so the process should exit.
+     */
+    public void awaitTermination() throws InterruptedException {
+        while (server.isRunning()) {
+            RaftServer r = raft;
+            if (r != null && !r.status().running()) {
+                return;
+            }
+            Thread.sleep(100);
+        }
+    }
+
+    /** What stopped the node by itself, or null. */
+    public Throwable failure() {
+        RaftServer r = raft;
+        Throwable f = r == null ? null : r.failure();
+        return f != null ? f : server.failure();
+    }
+
     /** The node's replica, for inspection; only the Raft log writes to it. */
     public LsmStore store() {
         return store;
