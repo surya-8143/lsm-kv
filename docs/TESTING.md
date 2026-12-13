@@ -21,6 +21,9 @@
 | RESP codec | Commands parse the same however TCP splits them (every byte boundary, random chunks); inline commands follow Redis's quoting; malformed or oversized input is a protocol error; headers alone can't make the parser allocate what they declare | `RespParserTest`, `RespParserFuzzTest`, `RespWriterTest` | 300 random tries | same |
 | Commands | Every command's exact reply bytes, arity and option errors, binary safety, atomic `DEL`/`MSET`, the reply-size limit, and store failures answered with an error, not a crash | `CommandHandlerTest` | always | always |
 | Server end to end | A real client (Jedis) runs every command, every byte value, 1 MiB values and 200 concurrent clients; 10,000 pipelined commands get their replies in order under each fsync mode, and `always` group-commits them; a client that never reads is paused and can't stall others; writes survive a restart and a killed server; the packaged jar runs with `java -jar` and reports its version in `INFO` | `RespServerIT`, `PipelineIT`, `BackpressureIT`, `ServerRestartIT`, `PackagedJarIT` | always | always |
+| Raft rules | Each rule of the Raft core on hand-built inputs: timeouts, vote rules, pre-vote, the lease, conflict hints, stale rejections, flow control, the Figure 8 commit rule, check-quorum, ReadIndex, the Ready contract, restarts | `RaftCoreTest`, `RaftLogTest`, `MemoryRaftStorageTest`, `RaftTypesTest` | always | always |
+| Raft simulation | Random runs of 3- and 5-node clusters, with lost, delayed, duplicated and reordered messages, crashes (including between persisting and sending), restarts and partitions, keep Raft's safety properties and linearizable reads after every step, then converge once the faults stop | `RaftSimulationTest`, `testkit/SimCluster`, `testkit/SimNetwork` | 100 seeds × 2,000 steps | 10,000 seeds |
+| Raft scenarios | The classic cases, steered by hand: elections, re-election, a stale log can't win, a minority can't commit, healing, conflict hints, a stale leader steps down, the paper's Figure 8, one node, ReadIndex; the simulator's own checks fire on broken logs | `RaftScenarioTest`, `SimClusterTest` | always | always |
 | Benchmark baselines | Bitcask rebuilds its index on open, cuts a torn or corrupt tail, keeps its sync promises and survives concurrent use; RocksDB and the in-memory map agree with the store on the same operations, including unsigned key order; every store runs every DbBench workload at a tiny size, so a broken harness fails the build | `BitcaskStoreTest`, `BaselineStoresTest`, `DbBenchSmokeTest` (bench module) | always | always |
 
 ## Model-based testing (the oracle)
@@ -85,3 +88,70 @@ A killed process leaves its writes in the OS page cache, so crash tests can't te
 `cutPowerAfterRenameTo("MANIFEST")` cuts the power at one exact moment: a new MANIFEST has taken effect, but the directory sync after it hasn't run. `PowerLossCompactionTest` does this during a compaction, and the first version of the test **found a real bug**. The compaction's output tables were fsynced, but their directory entries only became durable with the sync *after* the rename. The cut therefore left a durable MANIFEST naming tables that no longer existed, and the store couldn't open (`NoSuchFileException: 000081.sst`). Flushes had the same window. `Manifest.write` now also syncs the directory *before* the rename, as RocksDB does before it commits a flush or compaction. The test's second half cuts the power at random moments while compactions run in the background, ten cycles per style. The simulation also injects write and fsync failures (`failAfterBytes`, `failSyncs`).
 
 Simplifications: renames, deletes and truncations are durable immediately, and unsynced data is lost as a prefix; real write-back can persist later pages first, and zero-filled tails are tested separately in `LogTest`.
+
+## Raft: deterministic simulation
+
+`RaftCore` has no threads, clocks or I/O (see [DESIGN.md, chapter 8](DESIGN.md#8-raft-a-deterministic-core-tested-by-simulation)). A whole cluster therefore runs inside one test thread, and a seed fixes everything that happens. [`SimCluster`](../core/src/test/java/io/github/surya_8143/lsmkv/testkit/SimCluster.java) runs 3 or 5 cores, each with a `MemoryRaftStorage`, over [`SimNetwork`](../core/src/test/java/io/github/surya_8143/lsmkv/testkit/SimNetwork.java).
+
+**A random run** has 2,000 steps. Each step does one of:
+- deliver 1–8 messages that are due (half of all steps, when any are due);
+- tick a random node;
+- propose a command at a node that thinks it leads;
+- ask a leader for a read point;
+- inject a fault: crash a node, restart one from its storage, split the nodes into two random sides, or heal. Each seed picks the fault rate: 0.5%, 2% or 5% of the steps.
+
+**The network** delays each message by up to 5 steps, drops 5% of messages, duplicates 2%, and delivers the rest in random order.
+
+**Each seed also picks** the cluster size, whether pre-vote is on, and the message size limit. The limit is 1 MiB, or 64 bytes, so that every message carries one entry and catching up takes many round trips.
+
+**Handling Readies.** After every action, each node's Ready is handled as the runtime will handle it: persist, send, apply, advance. In 1 Ready in 500 the node crashes after persisting and before sending, a moment the contract says must be safe.
+
+**Checked after every step:**
+- **Election Safety:** at most one leader per term. The leader of every term ever seen is recorded.
+- **Log Matching:** if two nodes' persisted logs hold an entry with the same index and term, the logs are identical up to that entry.
+- **Leader Completeness:** a leader of term T holds every entry committed in an earlier term.
+- **State Machine Safety:**
+  - every node applies the same entry at each index, checked against one global sequence of applied entries;
+  - no two nodes ever report different committed entries at the same index.
+- **Linearizable reads:** a read point is at least the index of every write acknowledged before the read was asked. A proposal counts as acknowledged when the node that proposed it applies an entry with the same index, term and command. That is when the Phase 8 server will reply to the client.
+
+**Then liveness.** The run heals the network, restarts every crashed node and turns faults off. Within 500 steps the cluster must converge:
+- one leader, followed by every node in the same term;
+- identical logs;
+- everything committed and applied everywhere;
+- every acknowledged proposal applied on every node, at its index.
+
+**Seeds.** Each build runs 100 seeds from a random base, and the nightly job runs 10,000. The output names the base:
+
+```
+raft simulation: 100 seeds from 126039907069596847, 6392 acknowledged proposals, slowest convergence 68 steps
+```
+
+A failure prints the seed, the step, every node's state and the last 60 events. This replays it exactly:
+
+```
+.\mvnw.cmd -B -pl core test "-Dtest=RaftSimulationTest" "-Dlsmkv.raft.seed=<seed>"
+```
+
+`RaftSimulationTest.aSeedReplaysExactly` and `SimClusterTest.theSameSeedGivesTheSameRun` check that a seed always gives the same run. The rest of `SimClusterTest` checks that the invariant checks fire on logs that break them.
+
+Locally, 10,000 seeds (20 million random steps) took 16 s. 629,952 proposals were acknowledged, and every run converged within 135 fault-free steps.
+
+**What it found.** During development the simulator found three liveness problems in the core. Each is fixed and covered by a unit test:
+- **Slow catch-up.** With 64-byte messages, a follower far behind gained one message per round trip. The leader now streams up to 64 messages ahead (replicate mode).
+- **Flooding.** Resending the whole window to a slow follower on every heartbeat sent messages faster than the network delivered them. A heartbeat now resends one message.
+- **Mode flipping.** Delayed and duplicated rejections, arriving after the leader had found the match point, threw followers back into probe mode again and again. Stale rejections are now ignored (`rejectedIndex`).
+
+**Scenario tests.** [`RaftScenarioTest`](../core/src/test/java/io/github/surya_8143/lsmkv/raft/RaftScenarioTest.java) steers a fault-free `SimCluster` by hand: tick one node, deliver or drop chosen messages, crash, restart, partition. Every invariant check still runs after each step. The Figure 8 test writes the paper's logs straight into storage, then plays the figure out message by message.
+
+**Planted bugs.** To make sure the checks can fail, seven bugs were planted in `RaftCore` one at a time. The simulator ran 2,000 seeds against each, and the unit and scenario tests ran too. All seven were caught:
+
+| Planted bug | The simulator reported | Also caught by |
+|---|---|---|
+| Commit by counting, without the term check | a linearizability failure | `aLeaderCommitsByCountingOnlyEntriesOfItsOwnTerm`, the Figure 8 scenario |
+| Vote without the election restriction | Leader Completeness | `votesOncePerTermAndOnlyForAnUpToDateLog`, `aNodeWithAStaleLogCannotWin` |
+| Vote more than once per term | Election Safety | `votesOncePerTermAndOnlyForAnUpToDateLog`, the Figure 8 scenario |
+| A follower commits beyond what the message verified | State Machine Safety | `aFollowerCommitsOnlyWhatTheMessageVerified` |
+| Accept AppendEntries from a stale term | the core's own check: two leaders in one term | `staleRequestsAreRejectedWithTheCurrentTerm`, the minority-partition scenario |
+| Answer reads without a quorum | a linearizability failure | both ReadIndex unit tests, the ReadIndex scenario |
+| No no-op on election | liveness: no convergence | 9 unit tests and 3 scenarios |

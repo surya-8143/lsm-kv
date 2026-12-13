@@ -312,3 +312,125 @@ Redis does this differently. It keeps running a pipelining client's commands and
 **Trade-offs.**
 - Every command runs on one core.
 - A `GET` that misses the block cache stalls every client for the length of one disk read. Redis never pays this because it keeps all data in memory, but its dataset must fit in RAM; ours doesn't have to.
+
+## 8. Raft: a deterministic core, tested by simulation
+
+**Problem.** `v1.1` replicates the store across three nodes so that it survives losing any one of them. That takes consensus: every node must apply the same commands in the same order while nodes crash and restart, messages are lost, delayed, duplicated or reordered, and the network splits. Consensus bugs hide in rare interleavings, so the code must also be testable in a way that finds those interleavings and can replay them.
+
+**Shape: a pure state machine** ([`RaftCore`](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java)), as in etcd/raft:
+- **Nothing inside does I/O or keeps time.** There are no threads, clocks, sockets or files. Time arrives as `tick()` and the network as `step(message)`. Clients call `propose(command)` and `readIndex(ctx)`. The randomness for election timeouts comes from a generator passed in.
+- **Everything the node wants done comes out of `ready()` as one `Ready`:**
+  - the hard state and log entries to persist, and where to truncate first;
+  - the messages to send;
+  - the committed entries to apply;
+  - the reads that a majority has confirmed.
+- **The caller handles a Ready in a fixed order:**
+  1. persist;
+  2. send;
+  3. apply;
+  4. call `advance(ready)`.
+
+  Nothing else may be called between `ready()` and `advance()`; the core throws if it is.
+- **Persisting before sending is what makes crashes safe.** A vote or an acknowledgement is a promise about the node's disk, such as "I voted for node 3 in term 7" or "I hold entry 42". If the message left first and the node then crashed, it could restart without that state and break the promise.
+- **One core, two drivers.** The same code runs in the simulator now and in the server in Phase 8. The server adds a thread, a timer, a file-backed log and TCP.
+
+**Roles.** A node starts as a follower, in the term and with the vote and log its storage holds:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Follower: start or restart
+    Follower --> PreCandidate: election timeout
+    PreCandidate --> Candidate: a majority would vote for it
+    PreCandidate --> PreCandidate: election timeout
+    Candidate --> Leader: a majority votes for it
+    Candidate --> PreCandidate: election timeout
+    PreCandidate --> Follower: a majority refuses, or a leader is heard
+    Candidate --> Follower: a majority refuses, or a leader of its term is heard
+    Leader --> Follower: no majority heard within an election timeout (check-quorum)
+    note right of Follower
+        Any role becomes a follower on seeing a higher term,
+        except for pre-vote traffic and vote requests during the lease.
+    end note
+```
+
+With pre-vote turned off, an election timeout leads straight to Candidate.
+- **Pre-candidate:** keeps its term and asks the other nodes whether they would vote for it in term + 1.
+- **Candidate:** increments its term and votes for itself.
+- **Election timeouts** are drawn from [10, 20) ticks. A leader sends heartbeats every 2 ticks.
+
+**Figure 2, rule by rule.** Figure 2 of the [Raft paper](https://raft.github.io/raft.pdf) summarizes the whole algorithm. This is where each part lives:
+
+| Figure 2 | Here |
+|---|---|
+| **State:** persistent `currentTerm`, `votedFor`, `log[]` | `HardState(term, votedFor, commit)` and the log's unpersisted entries. The caller writes them from each `Ready` before sending its messages ([RaftCore.java:344](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L344)). `commit` is persisted too; see below. |
+| Volatile `commitIndex`, `lastApplied` | `commit` and `applied`. `applied` moves when the caller calls `advance` after applying a Ready's entries ([RaftCore.java:362](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L362)). |
+| Leaders: `nextIndex[]`, `matchIndex[]` | `Progress.next` and `Progress.match`, plus the replication mode and the window of messages in flight ([RaftCore.java:130](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L130)) |
+| **AppendEntries** arguments | `AppendEntries(term, from, to, prevIndex, prevTerm, entries, commit, readCtx)`. `readCtx` is for ReadIndex. |
+| AppendEntries results: `term`, `success` | `AppendEntriesResp(term, from, to, success, matchIndex, rejectedIndex, conflictIndex, conflictTerm, readCtx)`. The reply names the index that matched or was rejected, so the leader doesn't have to remember what it sent. |
+| Receiver 1: reply false if `term < currentTerm` | [RaftCore.java:257](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L257), for every kind of message. Stale requests are answered with the current term; stale replies are dropped. |
+| Receiver 2: reply false if there is no entry at `prevLogIndex` with term `prevLogTerm` | [RaftCore.java:599](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L599), with the conflict hints |
+| Receiver 3: if an existing entry conflicts with a new one, delete it and all that follow | [RaftCore.java:618](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L618). This happens only on a real conflict, so a delayed, shorter AppendEntries never truncates. Truncating a committed entry throws. |
+| Receiver 4: append any new entries | [RaftCore.java:628](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L628) |
+| Receiver 5: `commitIndex = min(leaderCommit, index of last new entry)` | [RaftCore.java:632](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L632). The "last new entry" is the last index this message verified, not the end of the log. Beyond it, the log may still hold an old leader's entries. |
+| **RequestVote** arguments and results | `RequestVote(term, from, to, lastIndex, lastTerm, preVote)` and `RequestVoteResp(term, from, to, granted, preVote)` |
+| Receiver 1: reply false if `term < currentTerm` | as for AppendEntries |
+| Receiver 2: grant if `votedFor` is null or the candidate, and the candidate's log is at least as up to date | [RaftCore.java:530](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L530). "Up to date" (§5.4.1, the election restriction) means a higher last term, or the same last term and a log at least as long ([RaftLog.java:165](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftLog.java#L165)). As in etcd, a node also refuses while it knows a leader of the term. |
+| **All servers:** if `commitIndex > lastApplied`, apply | the Ready's `committedEntries` ([RaftCore.java:353](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L353)) |
+| All servers: a term `T > currentTerm` means set `currentTerm = T` and become a follower | [RaftCore.java:244](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L244). The exceptions are pre-vote traffic and vote requests during the lease. |
+| **Followers:** answer RPCs; on an election timeout without hearing from the leader or granting a vote, become a candidate | `tick()` ([RaftCore.java:220](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L220)). The timer resets on AppendEntries ([RaftCore.java:597](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L597)) and on granting a vote. |
+| **Candidates:** increment the term, vote for self, reset the timer, send RequestVote | `campaign` ([RaftCore.java:510](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L510)) |
+| Candidates: a majority makes a leader; AppendEntries from a new leader makes a follower; a timeout starts a new election | `tallyAndAct` ([RaftCore.java:561](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L561)), [RaftCore.java:593](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L593), and `tick()` |
+| **Leaders:** on election, send heartbeats, and repeat them when idle | `becomeLeader` sends every follower its no-op ([RaftCore.java:457](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L457)). Heartbeats go out every `heartbeatTicks` ([RaftCore.java:660](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L660)). |
+| Leaders: on a client command, append it and respond after it is applied | `propose` ([RaftCore.java:281](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L281)). In Phase 8 the runtime answers once the entry is applied with the term it was proposed in. |
+| Leaders: if `lastIndex ≥ nextIndex`, send entries from `nextIndex`. On success, update `nextIndex` and `matchIndex`; on an inconsistency, decrement `nextIndex` and retry. | `replicate` and `sendAppend` ([RaftCore.java:695](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L695)), and the reply handling at [RaftCore.java:739](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L739). The leader jumps using the conflict hints instead of decrementing. |
+| Leaders: if some `N > commitIndex` has a majority with `matchIndex ≥ N` and `log[N].term == currentTerm`, set `commitIndex = N` | `maybeCommit` ([RaftCore.java:796](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L796)). The term check is the Figure 8 rule. |
+
+**Why the commit rule checks the term (Figure 8).** Suppose a leader of term 4 learns that a majority holds entry 2 from term 2. It still may not commit that entry by counting. A node whose log ends in term 3 can still win term 5, because its last term beats 2. It would then overwrite entry 2 on that majority. Once an entry from the leader's own term commits, though, the election restriction stops anyone without it from winning, and everything before it is safe too. `RaftScenarioTest` builds this situation message by message and checks that entry 2 is not committed and is later overwritten.
+
+**Beyond Figure 2.** A working cluster needs more than Figure 2 lists. The paper and Ongaro's thesis describe most of it, and etcd adds the rest:
+- **A no-op on election (§8).** By the commit rule, a new leader can't commit earlier terms' entries by counting. So it appends an empty entry of its own term at once; when that commits, so does everything before it. The no-op also tells the leader its commit index, which ReadIndex needs. Without it, a leader elected after a crash may never commit entries already on a majority until some client writes.
+- **Pre-vote (thesis §9.6).** Before a real election, a node asks "would you vote for me in term T + 1?" and nobody changes term. A node cut off by a partition keeps timing out. Without pre-vote its term keeps climbing, and when it returns, that higher term deposes the working leader. With pre-vote it can't win the pre-vote, so its term stays where it was.
+- **Check-quorum and the lease.**
+  - A leader that hasn't heard from a majority within an election timeout steps down. A leader stuck in a minority therefore stops taking writes that could never commit.
+  - In turn, a node that heard from its leader within the minimum election timeout ignores vote requests for a higher term. The sender is probably back from a partition.
+  - Neither rule affects safety, only when elections happen. With pre-vote, they keep a flapping node from disrupting a healthy cluster.
+- **Flow control per follower (etcd's `Progress`).** Each follower is in one of two modes:
+  - *Probe*: one AppendEntries in flight at a time, while the leader looks for the point where their logs agree.
+  - *Replicate*: after a success, the leader streams new entries without waiting, up to 64 unacknowledged messages of up to `maxMessageBytes` each.
+
+  A rejection puts a follower back in probe mode. Suppose a follower's match index hasn't moved since the previous heartbeat while entries are outstanding. Then its next heartbeat resends one message from the match point. A lost message is repaired within a heartbeat, and a slow link isn't flooded with copies of the whole window.
+- **Conflict hints (end of §5.3).** A follower that rejects an append says why:
+  - its log is too short: `conflictIndex = lastIndex + 1`;
+  - or it has term T at `prevIndex`: `conflictTerm = T`, and `conflictIndex` is the first index of term T in its log.
+
+  The leader then jumps over the whole conflicting term instead of stepping back one entry per round trip. `RaftScenarioTest` repairs a follower with 40 divergent entries after a single rejection.
+- **Stale rejections are ignored.** Each rejection names the `prevIndex` it rejected, in `rejectedIndex`, a field Figure 2 doesn't have. With delays and duplicates, an old rejection can arrive after the leader has already found the match point. Acting on it would throw the follower back into probe mode for nothing. So the leader acts on a rejection only if it is:
+  - in probe mode, for the one probe it is waiting for;
+  - in replicate mode, for an index above the match point.
+
+  etcd's `MaybeDecrTo` does the same. The simulator found this: without the check, followers flipped between modes and some runs never settled.
+- **Linearizable reads without writing to the log (ReadIndex, thesis §6.4):**
+  1. `readIndex(ctx)` records the commit index and sends heartbeats carrying `ctx`.
+  2. Once a majority answers, the node was still the leader when the read was asked. So every write acknowledged before then is at or below that index.
+  3. The runtime serves the read after applying that far.
+
+  A new leader first waits for its no-op to commit, because until then it doesn't know its commit index. One confirmation covers every read registered before it, so reads are batched. A deposed leader never gets its majority, so it never answers.
+- **The commit index is persisted**, as in etcd. A restarted node then re-applies its committed entries at once, without waiting to hear from a leader.
+
+**How it is tested** ([TESTING.md](TESTING.md#raft-deterministic-simulation)):
+- **Unit tests** check each rule on hand-built inputs.
+- **A deterministic simulator** runs thousands of seeded, fault-injected cluster runs and checks Raft's safety properties after every step.
+- **Scenario tests** steer the classic cases by hand, Figure 8 among them.
+- **Seven deliberately planted bugs** in the core are each caught.
+
+**Alternatives.**
+- **Threads and timers inside the Raft code**, as most course implementations do it. That is quicker to write, but the outcome depends on thread scheduling. A bug seen once in a thousand runs can't be replayed, and tests have to sleep.
+- **Multi-Paxos** gives the same guarantees, but the paper leaves the log and leader election to the implementer. Raft's single leader with a log maps directly onto a replicated write-ahead log.
+- **Lease-based reads** (etcd's `ReadOnlyLeaseBased`) skip the round trip per batch of reads. They are correct only while clocks drift less than the lease margin. ReadIndex costs one heartbeat round and assumes nothing about clocks.
+- **Testing real processes over a real network**, Jepsen style, is closer to production but slow and not reproducible. The simulator runs 10,000 seeds of 2,000 steps each in 16 seconds and replays any failure from its seed. Phase 8 adds tests on real nodes as well.
+
+**Trade-offs and limits.**
+- **Static membership:** the voters are fixed in the configuration. There is no leadership transfer and there are no learners.
+- **No log compaction or snapshots:** the log grows without bound, and a far-behind follower catches up from the start of the log.
+- **One leader for all writes:** a write costs a round trip to a majority, and the cluster takes writes at one node's rate.
+- **A Ready per input:** each one is persisted before its messages go out, so every round of messages waits for a disk write. Phase 8 syncs once per batch of events.

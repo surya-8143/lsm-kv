@@ -3,7 +3,7 @@
 A crash-safe, persistent key-value store built from scratch in Java 25 on a log-structured merge-tree, the design behind LevelDB, RocksDB and Cassandra. It speaks the Redis protocol, so `redis-cli` and Redis client libraries work against it unchanged. No runtime dependencies.
 
 [![CI](https://github.com/surya-8143/lsm-kv/actions/workflows/ci.yml/badge.svg)](https://github.com/surya-8143/lsm-kv/actions/workflows/ci.yml)
-[![Line coverage](https://img.shields.io/badge/line%20coverage-92%25-brightgreen)](docs/TESTING.md)
+[![Line coverage](https://img.shields.io/badge/line%20coverage-93%25-brightgreen)](docs/TESTING.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Java 25](https://img.shields.io/badge/Java-25-orange)](https://adoptium.net/)
 
@@ -16,7 +16,8 @@ A crash-safe, persistent key-value store built from scratch in Java 25 on a log-
 - **Built and tested from first principles:**
   - Hand-written core: skip list, write-ahead log, SSTables, LRU cache, loser-tree merge and compaction.
   - Tests: model-based tests against a `TreeMap` oracle, crash and power-loss tests, fuzzing.
-  - 92% line coverage.
+  - 93% line coverage.
+- **Raft consensus written from scratch** as a deterministic state machine, ready for replication in `v1.1`. A simulator runs thousands of seeded 3- and 5-node clusters through crashes, partitions and lost, duplicated and reordered messages, and checks Raft's safety properties after every step. It catches all seven bugs planted to test it.
 
 ## Status
 
@@ -28,7 +29,8 @@ A crash-safe, persistent key-value store built from scratch in Java 25 on a log-
 | Phase 4 | Bloom filters, sharded LRU block cache, loser-tree merge | done |
 | `v0.2` | Leveled compaction (universal as an option), background flush and compaction with write stalls, lock-free memtable reads, write/space amplification metrics | done |
 | `v1.0` | Redis-protocol server, baselines (RocksDB, Bitcask), benchmarks, documentation | done |
-| `v1.1` | 3-node replication with a from-scratch Raft implementation | planned |
+| Phase 7 | Raft core written from scratch (pre-vote, check-quorum, flow control, ReadIndex) as a deterministic state machine, with a deterministic cluster simulator and scenario tests | done |
+| `v1.1` | 3-node replication: the Raft runtime, a file-backed Raft log, TCP transport, cluster mode in the server | planned |
 
 ## Architecture
 
@@ -171,13 +173,14 @@ Redis keeps everything in memory. LSM-KV keeps its data on disk behind a 64 MiB 
 
 ## Correctness and testing
 
-453 unit and 29 integration tests run on every build on Linux and Windows, with a JaCoCo gate (line coverage 92%). A nightly job runs the larger sizes. Details: [docs/TESTING.md](docs/TESTING.md).
+522 unit and 29 integration tests run on every build on Linux and Windows, with a JaCoCo gate (line coverage 93%). A nightly job runs the larger sizes. Details: [docs/TESTING.md](docs/TESTING.md).
 
 - **Model-based:** random sequences of puts, deletes, batches, scans, flushes, compactions and reopens must behave exactly like a `TreeMap`, under 24 configurations (jqwik, with shrinking).
 - **Process crashes:** a child JVM writes and acknowledges; the test kills it (`SIGKILL` / `TerminateProcess`) or halts it at an injected crash point, reopens the store, and checks that every acknowledged write survived and nothing else appeared.
 - **Power loss:** a fault-injecting file system drops everything not fsynced, including directory entries, then the store must recover to what its sync policy promised. This found a real bug: a compaction's new tables could vanish because their directory entry wasn't fsynced before the MANIFEST named them.
 - **Layout invariants:** every MANIFEST the store commits is read back from disk and checked.
 - **Concurrency:** writers, readers and scanners run during constant flushes and compactions; values never go backwards and scans stay sorted.
+- **Raft:** a deterministic simulator runs whole clusters in one thread, 100 seeds per build and 10,000 nightly. It injects crashes, partitions and lost, delayed, duplicated and reordered messages, and checks Election Safety, Log Matching, Leader Completeness, State Machine Safety and linearizable reads after every step. Any failure replays from its seed. Scenario tests replay the classic cases by hand, including the Raft paper's Figure 8.
 - **Server:** the RESP parser is fuzzed across random TCP splits, and the server is tested with a real client (Jedis), 200 concurrent clients, 10,000-command pipelines, clients that never read, and kill-and-restart under each fsync mode.
 
 ## Design decisions
@@ -189,11 +192,12 @@ Each is argued, with the alternatives, in [docs/DESIGN.md](docs/DESIGN.md):
 - a MANIFEST rewritten and renamed atomically rather than an edit log;
 - reference-counted versions so compaction never deletes a file a reader still uses;
 - leveled compaction by default, universal as an option, both measured;
-- one event-loop thread with backpressure, rather than a thread per connection.
+- one event-loop thread with backpressure, rather than a thread per connection;
+- Raft as a pure state machine with no threads, clocks or I/O (as in etcd), so a simulator can test it deterministically.
 
 ## Limitations and future work
 
-- Single node until `v1.1` adds Raft replication.
+- Single node until `v1.1`. The Raft core is built and tested, but the server doesn't use it yet.
 - The server runs every command on one thread; a block-cache miss stalls all clients for one disk read.
 - No TTLs, transactions (`MULTI`), pub/sub or RESP3; no authentication or TLS (the server binds to localhost by default).
 - No compression, no snapshots or point-in-time reads, no key-value separation for large values.
@@ -207,6 +211,7 @@ Each is argued, with the alternatives, in [docs/DESIGN.md](docs/DESIGN.md):
 core/      the store and the server; no runtime dependencies
   memtable/  wal/  sstable/  bloom/  cache/  iterator/  version/  compaction/
   server/    RESP parser, commands, event loop
+  raft/      the Raft core: elections, replication, ReadIndex (no I/O)
   cli/       server, stats, dump-manifest, dump-sst
   env/       file-system abstraction (fault injection plugs in here)
 bench/     DbBench, JMH micro-benchmarks, baselines: RocksDB, Bitcask, an in-memory map
@@ -221,7 +226,7 @@ docs/      DESIGN, FORMATS, TESTING, BENCHMARKS
 - [mini-lsm](https://skyzh.github.io/mini-lsm/), a course on building an LSM-tree
 - [Bitcask: A Log-Structured Hash Table for Fast Key/Value Data](https://riak.com/assets/bitcask-intro.pdf)
 - [Redis serialization protocol specification](https://redis.io/docs/latest/develop/reference/protocol-spec/)
-- [In Search of an Understandable Consensus Algorithm (Raft)](https://raft.github.io/raft.pdf), [etcd/raft](https://github.com/etcd-io/raft) and [MIT 6.5840](https://pdos.csail.mit.edu/6.824/), for `v1.1`
+- [In Search of an Understandable Consensus Algorithm (Raft)](https://raft.github.io/raft.pdf), [etcd/raft](https://github.com/etcd-io/raft) and [MIT 6.5840](https://pdos.csail.mit.edu/6.824/), for the Raft core and `v1.1`
 
 ## License
 
