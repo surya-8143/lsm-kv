@@ -27,7 +27,7 @@ import java.util.Objects;
  * <p>Not thread-safe: one thread applies, in log order. {@link #lastApplied()} may be read from any
  * thread.
  */
-public final class KvStateMachine {
+public final class KvStateMachine implements StateMachine {
 
     /** Where the index of the last applied entry is kept, as 8 big-endian bytes. Clients can't write
      *  keys starting with a zero byte in cluster mode, so this can't collide with theirs. */
@@ -55,6 +55,7 @@ public final class KvStateMachine {
     }
 
     /** The index of the last entry applied, 0 if none. */
+    @Override
     public long lastApplied() {
         return lastApplied;
     }
@@ -66,6 +67,7 @@ public final class KvStateMachine {
      * @throws IllegalStateException if {@code entry} isn't the next one
      * @throws IOException if the store can't write; the entry isn't applied, and the store has failed
      */
+    @Override
     public byte[] apply(LogEntry entry) throws IOException {
         if (entry.index() != lastApplied + 1) {
             throw new IllegalStateException("entry %d applied after entry %d".formatted(entry.index(), lastApplied));
