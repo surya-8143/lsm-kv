@@ -5,6 +5,8 @@ import io.github.surya_8143.lsmkv.Stats;
 import io.github.surya_8143.lsmkv.env.FileNames;
 import io.github.surya_8143.lsmkv.env.NioEnv;
 import io.github.surya_8143.lsmkv.memtable.Value;
+import io.github.surya_8143.lsmkv.server.EventLoopServer;
+import io.github.surya_8143.lsmkv.server.ServerConfig;
 import io.github.surya_8143.lsmkv.sstable.Footer;
 import io.github.surya_8143.lsmkv.sstable.IndexBlock;
 import io.github.surya_8143.lsmkv.sstable.TableIterator;
@@ -32,10 +34,13 @@ import java.util.Locale;
  *   dump-sst &lt;file&gt;        footer, index, every entry and summary stats of one table
  *   dump-manifest &lt;dir&gt;    the store's live tables per level, from its MANIFEST
  *   stats &lt;dir&gt;            files, bytes and key range per level, logs, and space amplification
+ *   server [flags]         serve a store over the Redis protocol until Ctrl+C:
+ *                          --dir data --port 6380 --bind 127.0.0.1 --fsync always|everysec|no --cache-mb 64
  * </pre>
  *
- * Every command only reads: {@code stats} opens the tables the MANIFEST lists without opening the
- * store, so it replays no log, writes no MANIFEST, takes no lock and starts no compaction.
+ * Every command but {@code server} only reads: {@code stats} opens the tables the MANIFEST lists
+ * without opening the store, so it replays no log, writes no MANIFEST, takes no lock and starts no
+ * compaction.
  *
  * Keys and values print as quoted text when they are printable ASCII and as hex otherwise; long
  * values are cut at 32 bytes. Exit codes: 0 success, 1 error, 2 bad usage.
@@ -56,6 +61,9 @@ public final class Main {
 
     /** Runs a command, printing to {@code out} and {@code err}, and returns the exit status. */
     public static int run(String[] args, PrintStream out, PrintStream err) {
+        if (args.length >= 1 && args[0].equals("server")) {
+            return serve(Arrays.copyOfRange(args, 1, args.length), out, err);
+        }
         if (args.length != 2) {
             return usage(err);
         }
@@ -77,7 +85,52 @@ public final class Main {
 
     private static int usage(PrintStream err) {
         err.println("usage: lsm-kv dump-sst <file> | dump-manifest <dir> | stats <dir>");
+        err.println("       lsm-kv server [--dir data] [--port 6380] [--bind 127.0.0.1] "
+                + "[--fsync always|everysec|no] [--cache-mb 64]");
         return 2;
+    }
+
+    /**
+     * Serves a store until the process is told to stop (Ctrl+C, SIGTERM) or the server fails. A
+     * shutdown hook stops the server, which closes the store, so acknowledged writes are made durable
+     * before the process exits.
+     */
+    private static int serve(String[] flags, PrintStream out, PrintStream err) {
+        ServerConfig config;
+        try {
+            config = ServerConfig.parse(flags);
+        } catch (IllegalArgumentException e) {
+            err.println("error: " + e.getMessage());
+            return usage(err);
+        }
+        EventLoopServer server;
+        try {
+            server = EventLoopServer.start(config);
+        } catch (IOException | RuntimeException e) {
+            err.println("error: " + e);
+            return 1;
+        }
+        Thread hook = new Thread(server::stop, "lsmkv-shutdown");
+        Runtime.getRuntime().addShutdownHook(hook);
+        out.printf("lsm-kv serving %s on %s:%d (fsync %s); Ctrl+C to stop%n",
+                config.dir().toAbsolutePath(), config.bind(), server.port(), config.fsync());
+        out.flush();
+        try {
+            server.awaitTermination();
+        } catch (InterruptedException e) {
+            server.stop();
+            Thread.currentThread().interrupt();
+        }
+        try {
+            Runtime.getRuntime().removeShutdownHook(hook);
+        } catch (IllegalStateException shuttingDown) {
+            // The hook is what stopped the server.
+        }
+        if (server.failure() != null) {
+            err.println("error: server stopped: " + server.failure());
+            return 1;
+        }
+        return 0;
     }
 
     private static void dumpTable(Path file, PrintStream out) throws IOException {

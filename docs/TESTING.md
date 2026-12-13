@@ -17,6 +17,9 @@
 | Crash mid-compaction | A crash after the outputs are written, or after the MANIFEST names them, loses nothing; recovery deletes the outputs or the inputs as orphans | `CompactionCrashPointIT` | 2 points × 4 rounds | same |
 | Power loss | Each sync policy keeps what it promises, including when the power goes mid-compaction (both styles) | `PowerLossTest`, `PowerLossCompactionTest`, `GroupCommitTest`, `WalFailureTest` | always | always |
 | Background errors | A failed flush or compaction makes writes fail fast while reads keep working, and close still succeeds; open iterators keep compacted-away files readable | `BackgroundErrorTest`, `PinnedFilesTest` | always | always |
+| RESP codec | Commands parse the same however TCP splits them (every byte boundary, random chunks); inline commands follow Redis's quoting; malformed or oversized input is a protocol error; headers alone can't make the parser allocate what they declare | `RespParserTest`, `RespParserFuzzTest`, `RespWriterTest` | 300 random tries | same |
+| Commands | Every command's exact reply bytes, arity and option errors, binary safety, atomic `DEL`/`MSET`, the reply-size limit, and store failures answered with an error, not a crash | `CommandHandlerTest` | always | always |
+| Server end to end | A real client (Jedis) runs every command, every byte value, 1 MiB values and 200 concurrent clients; 10,000 pipelined commands get their replies in order under each fsync mode, and `always` group-commits them; a client that never reads is paused and can't stall others; writes survive a restart and a killed server | `RespServerIT`, `PipelineIT`, `BackpressureIT`, `ServerRestartIT` | always | always |
 
 ## Model-based testing (the oracle)
 
