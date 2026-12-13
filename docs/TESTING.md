@@ -164,10 +164,10 @@ Locally, 10,000 seeds (20 million random steps) took 16 s. 629,952 proposals wer
 
 The simulator checks the Raft core; these tests check everything around it: the Raft thread, the log on disk, TCP and the server. [`TestCluster`](../core/src/test/java/io/github/surya_8143/lsmkv/cluster/TestCluster.java) starts three `ClusterNode`s in the test's JVM, on free ports, each with its own directory, and can stop and restart any of them on the same ports.
 
-- **`ClusterFailoverIT`.** A client writes 10,000 keys. It follows `NOTLEADER`, and on a timeout or a dropped connection it moves to the next node. After a third of the writes the test stops the leader. A new leader must appear within 2 s, and every acknowledged write must then be readable. The old leader is restarted and must catch up until all three stores hold identical contents. A typical run prints:
+- **`ClusterFailoverIT`.** Eight clients write 10,000 keys between them. Each follows `NOTLEADER`, and on a timeout or a dropped connection it moves to the next node. One client writing alone would wait for two fsyncs in turn per write; on GitHub's Windows runners that is over 18 ms, and the test timed out there. Concurrent writes share fsyncs, as real clients' would. After a third of the writes the test stops the leader. A new leader must appear within 2 s, and every acknowledged write must then be readable. The old leader is restarted and must catch up until all three stores hold identical contents. A typical run prints:
 
   ```
-  failover: new leader 3 elected 483 ms after stopping 2; 10 client retries
+  failover: new leader 2 elected 164 ms after stopping 1; 8 clients, 40 retries
   ```
 
 - **`FollowerCatchUpIT`.** A stopped follower misses about 3 MB of writes and two deletes, then catches up to exactly the leader's contents. A second test stops all three nodes and restarts them; every write survives.

@@ -18,13 +18,18 @@ import redis.clients.jedis.exceptions.JedisConnectionException;
 import redis.clients.jedis.exceptions.JedisDataException;
 
 /**
- * The leader is stopped while a client writes: a new leader takes over, every acknowledged write
+ * The leader is stopped while clients write: a new leader takes over, every acknowledged write
  * survives, and the old leader, restarted, catches up to the same contents.
+ *
+ * <p>Several clients write at once, each its own share of the keys. A single client would wait for
+ * two fsyncs per write in turn, and how long that takes depends on the disk (over 18 ms per write on
+ * GitHub's Windows runners); concurrent writes share fsyncs, as real clients' writes would.
  */
 @Timeout(180)
 class ClusterFailoverIT {
 
     private static final int KEYS = 10_000;
+    private static final int CLIENTS = 8;
 
     @TempDir
     Path dir;
@@ -45,18 +50,23 @@ class ClusterFailoverIT {
 
         AtomicInteger acknowledged = new AtomicInteger();
         AtomicReference<Throwable> clientFailure = new AtomicReference<>();
-        RetryingClient client = new RetryingClient(cluster, oldLeader);
-        Thread writer = new Thread(() -> {
-            try {
-                for (int i = 0; i < KEYS; i++) {
-                    client.set("key" + i, "value" + i);
-                    acknowledged.incrementAndGet();
+        List<RetryingClient> clients = new ArrayList<>();
+        List<Thread> writers = new ArrayList<>();
+        for (int c = 0; c < CLIENTS; c++) {
+            RetryingClient client = new RetryingClient(cluster, oldLeader);
+            int first = c;
+            clients.add(client);
+            writers.add(Thread.ofPlatform().name("failover-writer-" + c).start(() -> {
+                try {
+                    for (int i = first; i < KEYS; i += CLIENTS) {
+                        client.set("key" + i, "value" + i);
+                        acknowledged.incrementAndGet();
+                    }
+                } catch (Throwable t) {
+                    clientFailure.compareAndSet(null, t);
                 }
-            } catch (Throwable t) {
-                clientFailure.set(t);
-            }
-        }, "failover-writer");
-        writer.start();
+            }));
+        }
 
         TestCluster.await(() -> acknowledged.get() >= KEYS / 3 || clientFailure.get() != null, Duration.ofSeconds(60),
                 "a third of the writes");
@@ -67,12 +77,19 @@ class ClusterFailoverIT {
         assertThat(newLeader).isNotEqualTo(oldLeader);
         assertThat(election).as("time to elect a new leader").isLessThan(Duration.ofSeconds(2));
 
-        writer.join(120_000);
-        client.close();
+        long joinDeadline = System.nanoTime() + Duration.ofSeconds(120).toNanos();
+        for (Thread w : writers) {
+            w.join(Math.max(1, (joinDeadline - System.nanoTime()) / 1_000_000));
+        }
+        int retries = 0;
+        for (RetryingClient c : clients) {
+            c.close();
+            retries += c.retries();
+        }
         assertThat(clientFailure.get()).isNull();
-        assertThat(writer.isAlive()).isFalse();
+        assertThat(writers).noneMatch(Thread::isAlive);
         assertThat(acknowledged.get()).isEqualTo(KEYS);
-        assertThat(client.retries()).as("the client had to retry during the failover").isPositive();
+        assertThat(retries).as("the clients had to retry during the failover").isPositive();
 
         try (Jedis jedis = cluster.jedis(newLeader)) {
             for (int i = 0; i < KEYS; i++) {
@@ -88,8 +105,8 @@ class ClusterFailoverIT {
         for (ClusterNode n : cluster.running()) {
             assertThat(TestCluster.contents(n)).as("node %d", n.id()).isEqualTo(expected);
         }
-        System.out.printf("failover: new leader %d elected %d ms after stopping %d; %d client retries%n",
-                newLeader, election.toMillis(), oldLeader, client.retries());
+        System.out.printf("failover: new leader %d elected %d ms after stopping %d; %d clients, %d retries%n",
+                newLeader, election.toMillis(), oldLeader, CLIENTS, retries);
     }
 
     /**

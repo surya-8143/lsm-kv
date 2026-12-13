@@ -487,9 +487,9 @@ flowchart LR
 - **Every request has a 5 s deadline.** A node cut off from the majority can't answer at all. A write that times out gets `-TIMEOUT ...; the write may still take effect`, because its entry may still commit.
 - **Keys starting with a zero byte are refused,** since `\0raft/applied` lives in the same keyspace. `INFO` reports the node's `role`, and its `cluster` section the term, leader, commit and applied indexes, log syncs and dropped messages.
 
-**Measured.** In `ClusterFailoverIT`, a client wrote 10,000 keys while the leader was stopped a third of the way through:
-- a new leader was elected 417 ms after the stop;
-- the client retried 10 times;
+**Measured.** In `ClusterFailoverIT`, eight clients wrote 10,000 keys while the leader was stopped a third of the way through:
+- a new leader was elected 133–483 ms after the stop, over six runs on this laptop and Linux CI;
+- the clients followed redirects and retried 40–56 times between them;
 - every acknowledged write was readable afterwards;
 - the old leader, restarted, caught up to identical contents.
 
