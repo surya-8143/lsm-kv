@@ -14,11 +14,6 @@
   <name>LSM-KV Benchmarks</name>
   <description>JMH micro-benchmarks, the DbBench macro benchmark and baseline stores.</description>
 
-  <properties>
-    <!-- This module has no JUnit tests, and surefire refuses tag filters without JUnit on the classpath. -->
-    <test.excludedGroups />
-  </properties>
-
   <dependencies>
     <dependency>
       <groupId>io.github.surya-8143</groupId>
@@ -36,6 +31,16 @@
     <dependency>
       <groupId>org.rocksdb</groupId>
       <artifactId>rocksdbjni</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.assertj</groupId>
+      <artifactId>assertj-core</artifactId>
+      <scope>test</scope>
     </dependency>
   </dependencies>
 
