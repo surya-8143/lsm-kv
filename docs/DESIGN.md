@@ -245,3 +245,70 @@ Only then are the replaced tables marked obsolete. A crash before the rename lea
 - **A thread pool for compactions (RocksDB `max_background_jobs`):** more throughput on many cores, at the price of picking non-conflicting compactions concurrently.
 - **Hazard pointers or epochs** instead of reference counts: cheaper for very hot reads, but much harder to get right in Java, where the GC already handles memory safety and only file lifetimes need counting.
 - **A lock-free multi-writer skip list (`ConcurrentSkipListMap`):** not needed, because group commit already gives one writer. A single writer also makes the reasoning far simpler: no CAS loops, no helping, no deletion races.
+
+## 7. The server: RESP on one event loop
+
+**Problem.** Existing Redis clients (redis-cli, redis-benchmark, Jedis) should work against the store unchanged. That has to hold without one thread per connection. `fsync=always` must stay fast, and a slow or hostile client must not be able to use up the server's memory.
+
+**Protocol** ([`RespParser`](../core/src/main/java/io/github/surya_8143/lsmkv/server/RespParser.java), [`RespWriter`](../core/src/main/java/io/github/surya_8143/lsmkv/server/RespWriter.java)):
+- RESP2 arrays of bulk strings come in, plus the inline commands that telnet sends.
+- **The parser is incremental.** It keeps its state between reads, so a command split across any number of TCP segments parses the same as one sent whole. `RespParserFuzzTest` checks this by cutting random command streams at random points.
+- **Memory follows the bytes received, not the sizes a header declares.** A header of `*1000000` makes the parser allocate 1,024 argument slots, and `$4000000` makes it allocate 64 KiB; both grow only as bytes arrive. Without this cap, a few dozen bytes of headers could make the server allocate gigabytes.
+- **Limits:**
+  - at most 1,048,576 arguments per command, as in Redis;
+  - an inline line may be at most 64 KiB;
+  - a bulk string may be at most the store's largest key or value plus 1 KiB (4 MiB values by default).
+- **Anything malformed or over a limit** gets `-ERR Protocol error: ...` after the replies to the commands before it, and the connection then closes, as Redis does.
+
+Commands ([`CommandHandler`](../core/src/main/java/io/github/surya_8143/lsmkv/server/CommandHandler.java)):
+- `GET`, `SET` (with `NX`/`XX`; the TTL options are refused), `DEL`, `EXISTS`, `MGET`, `MSET`;
+- `RANGE start end [LIMIT n]`, an extension that exposes the store's ordered scans;
+- `PING`, `ECHO`, `INFO`, `QUIT`;
+- just enough of `COMMAND`, `CONFIG GET` and `CLIENT` for redis-benchmark and Jedis to start.
+
+A store error or an unexpected exception becomes an error reply and leaves the connection open, so one bad request can't take the server down. Every store call happens before the first byte of its reply is written, so a failure never leaves half a reply behind.
+
+**One thread, in rounds** ([EventLoopServer.java:185](../core/src/main/java/io/github/surya_8143/lsmkv/server/EventLoopServer.java#L185)):
+
+```
+select ─► read once from each readable connection, parse, run its commands ─► one fsync if the round wrote (always) ─► write to every connection with replies
+```
+
+- **One thread owns everything:** the selector, every connection and every store call. Commands from different clients never interleave, so `SET NX` is atomic without a lock, as in Redis.
+- **The store's own background thread** still does flushes and compactions. The event loop only runs memtable operations and table reads.
+- **Replies are written at the end of the round**, as Redis does in `beforeSleep`. Usually the kernel takes a whole reply in one `write`; `OP_WRITE` is registered only when something is left over.
+
+**Group commit across clients** ([EventLoopServer.java:286](../core/src/main/java/io/github/surya_8143/lsmkv/server/EventLoopServer.java#L286)):
+- In `always` mode the store is opened with `SyncPolicy.None`.
+- The loop calls `syncWal()` once in each round that wrote, before it sends any of that round's replies. Every write in the round, from any client and any pipeline, shares that fsync. It is the same idea as the `WriteQueue` in chapter 2, but it groups writes across connections instead of threads.
+- **A client never sees a write that isn't durable.** A read of a fresh value in the same round waits for the same fsync, because its reply is sent after it.
+- **If the fsync fails, the server stops** and sends none of that round's replies, so nothing that may not be on disk is acknowledged.
+
+In one `PipelineIT` run, 13,334 pipelined writes were acknowledged after 78 fsyncs. `everysec` maps to `Periodic(1 s)` and `no` to `None`. `ServerRestartIT` kills a server running in a child JVM and checks that every acknowledged write is still there after a restart.
+
+**Backpressure** ([Connection.java:91](../core/src/main/java/io/github/surya_8143/lsmkv/server/Connection.java#L91)). A client can pipeline commands and never read the replies. Three limits keep that bounded:
+- **Soft limit (32 MiB of unsent output).** The connection stops running its queued commands and stops reading from its socket. TCP flow control then pushes back: the client's send buffer fills up and its writes block. Once the output drains below the limit, the queued commands run in a later round.
+- **Hard limit (256 MiB).** The connection is closed. Commands stop at the soft limit, so only a single huge reply can get past it.
+- **Reply limit.** `MGET` and `RANGE` replies may carry at most the hard limit:
+  - `RANGE` truncates, but always returns at least one pair, so a caller can page through;
+  - `MGET` is refused with an error.
+
+  Without this limit, `RANGE - + LIMIT 100000` over 1 MiB values would try to build a 100 GB reply.
+
+So a client that never reads costs at most the soft limit, plus one reply, plus a 65 KiB read buffer. In `BackpressureIT` the server ran 2 of 200 large `GET`s before the client read anything, while a second client was still served.
+
+Redis does this differently. It keeps running a pipelining client's commands and buffers the replies, capped by `client-output-buffer-limit` (unlimited for normal clients by default) and, since 7.0, by `maxmemory-clients`. We stop reading instead: the client is slowed down, not dropped.
+
+**Alternatives.**
+- **A thread per connection** (blocking sockets or virtual threads):
+  - Simpler code, and reads could run in parallel, since the store is thread-safe and memtable reads take no lock.
+  - But commands would interleave, so `SET NX`/`XX` would need a lock.
+  - In `always` mode, grouping would come from the `WriteQueue`'s leader instead of the round.
+  - It is a reasonable design. The event loop keeps Redis's semantics: each command is atomic and replies keep their order.
+- **Netty:** a runtime dependency, which this project rules out.
+- **Several event loops**, or I/O threads as in Redis 6: they would spread parsing and socket writes across cores, at the cost of handing commands between threads. Left out so that one thread owns all server state.
+- **Writing each reply as soon as it is ready:** one syscall per command instead of per round. In `always` mode it would also give up the shared fsync.
+
+**Trade-offs.**
+- Every command runs on one core.
+- A `GET` that misses the block cache stalls every client for the length of one disk read. Redis never pays this because it keeps all data in memory, but its dataset must fit in RAM; ours doesn't have to.

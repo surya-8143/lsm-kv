@@ -25,6 +25,26 @@ Requires JDK 25. The Maven Wrapper downloads Maven itself.
 .\mvnw.cmd -B verify    # PowerShell
 ```
 
+## Run the server
+
+The store speaks the Redis protocol (RESP2), so `redis-cli`, `redis-benchmark` and Redis client libraries work unchanged:
+
+```
+java -jar core/target/lsm-kv-core-0.1.0-SNAPSHOT.jar server --dir data --fsync always
+redis-cli -p 6380 set hello world
+redis-cli -p 6380 get hello
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--dir` | `data` | store directory |
+| `--port` | `6380` | TCP port (`0` picks a free one) |
+| `--bind` | `127.0.0.1` | address to listen on |
+| `--fsync` | `everysec` | `always` (one fsync per event-loop round, before any reply), `everysec` or `no`, as in Redis's `appendfsync` |
+| `--cache-mb` | `64` | block cache size |
+
+Commands: `GET`, `SET` (`NX`/`XX`), `DEL`, `EXISTS`, `MGET`, `MSET`, `RANGE start end [LIMIT n]` (an ordered scan; `-` and `+` mean unbounded), `PING`, `ECHO`, `INFO`, `QUIT`. The design: [docs/DESIGN.md §7](docs/DESIGN.md#7-the-server-resp-on-one-event-loop).
+
 ## Inspect a store
 
 ```
