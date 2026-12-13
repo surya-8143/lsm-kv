@@ -60,12 +60,14 @@ public sealed interface RaftMessage {
      * @param success whether the follower's log matched at {@code prevIndex}
      * @param matchIndex on success, the last index the follower now shares with the leader
      *     ({@code prevIndex} + the number of entries)
+     * @param rejectedIndex on rejection, the {@code prevIndex} that didn't match, so the leader can tell
+     *     a fresh rejection from one that a later success already overtook
      * @param conflictIndex on rejection, where the leader should try next: the follower's last index + 1
      *     if its log is too short, else the first index of {@code conflictTerm}
      * @param conflictTerm on rejection, the term of the follower's entry at {@code prevIndex}, or 0 if it
      *     has none there
      * @param readCtx the request's {@code readCtx}, echoed
      */
-    record AppendEntriesResp(long term, int from, int to, boolean success, long matchIndex, long conflictIndex,
-            long conflictTerm, long readCtx) implements RaftMessage {}
+    record AppendEntriesResp(long term, int from, int to, boolean success, long matchIndex, long rejectedIndex,
+            long conflictIndex, long conflictTerm, long readCtx) implements RaftMessage {}
 }
