@@ -24,6 +24,10 @@
 | Raft rules | Each rule of the Raft core on hand-built inputs: timeouts, vote rules, pre-vote, the lease, conflict hints, stale rejections, flow control, the Figure 8 commit rule, check-quorum, ReadIndex, the Ready contract, restarts | `RaftCoreTest`, `RaftLogTest`, `MemoryRaftStorageTest`, `RaftTypesTest` | always | always |
 | Raft simulation | Random runs of 3- and 5-node clusters, with lost, delayed, duplicated and reordered messages, crashes (including between persisting and sending), restarts and partitions, keep Raft's safety properties and linearizable reads after every step, then converge once the faults stop | `RaftSimulationTest`, `testkit/SimCluster`, `testkit/SimNetwork` | 100 seeds × 2,000 steps | 10,000 seeds |
 | Raft scenarios | The classic cases, steered by hand: elections, re-election, a stale log can't win, a minority can't commit, healing, conflict hints, a stale leader steps down, the paper's Figure 8, one node, ReadIndex; the simulator's own checks fire on broken logs | `RaftScenarioTest`, `SimClusterTest` | always | always |
+| Raft log and state machine | The Raft log and hard state survive power loss, a torn last record is cut off and damage before valid records is corruption, saves that would break the log are refused, a second open is refused; commands round-trip; each applied entry is one atomic batch with its index, so after a power loss the applied index matches the data exactly; replies match single-node mode | `FileRaftStorageTest`, `CommandCodecTest`, `KvStateMachineTest` | always | always |
+| Raft runtime | One thread drives the core: proposals that arrive together share one log sync, a restart resumes without re-applying and re-applies what the store lost, a write proposed by a deposed leader fails instead of getting another entry's reply, reads on the leader see every acknowledged write, a storage failure stops the node and fails every request | `RaftServerTest` (with an in-memory `LocalNetwork` that can cut nodes off) | always | always |
+| Raft transport | Messages round-trip and malformed ones are corruption; messages flow both ways in order, a restarted peer is reached again, sending never blocks and a peer that stops reading is reconnected, a bad frame closes only its connection, messages for another node or from a stranger are dropped | `MessageCodecTest`, `TcpTransportTest` | always | always |
+| Cluster end to end | Three nodes over TCP: 1,000 writes reach every store; followers redirect; commands keep their single-node meaning; pipelined replies stay in order; the leader is stopped during 10,000 writes and nothing acknowledged is lost; a follower catches up after missing 3 MB; reads on the leader are never stale; three `java -jar` processes survive killing the leader | `ClusterIT`, `ClusterFailoverIT`, `FollowerCatchUpIT`, `LinearizableReadIT`, `PackagedJarIT`, `ClusterConfigTest`, `MainTest` | always | always |
 | Benchmark baselines | Bitcask rebuilds its index on open, cuts a torn or corrupt tail, keeps its sync promises and survives concurrent use; RocksDB and the in-memory map agree with the store on the same operations, including unsigned key order; every store runs every DbBench workload at a tiny size, so a broken harness fails the build | `BitcaskStoreTest`, `BaselineStoresTest`, `DbBenchSmokeTest` (bench module) | always | always |
 
 ## Model-based testing (the oracle)
@@ -155,3 +159,32 @@ Locally, 10,000 seeds (20 million random steps) took 16 s. 629,952 proposals wer
 | Accept AppendEntries from a stale term | the core's own check: two leaders in one term | `staleRequestsAreRejectedWithTheCurrentTerm`, the minority-partition scenario |
 | Answer reads without a quorum | a linearizability failure | both ReadIndex unit tests, the ReadIndex scenario |
 | No no-op on election | liveness: no convergence | 9 unit tests and 3 scenarios |
+
+## Replication: real nodes
+
+The simulator checks the Raft core; these tests check everything around it: the Raft thread, the log on disk, TCP and the server. [`TestCluster`](../core/src/test/java/io/github/surya_8143/lsmkv/cluster/TestCluster.java) starts three `ClusterNode`s in the test's JVM, on free ports, each with its own directory, and can stop and restart any of them on the same ports.
+
+- **`ClusterFailoverIT`.** A client writes 10,000 keys. It follows `NOTLEADER`, and on a timeout or a dropped connection it moves to the next node. After a third of the writes the test stops the leader. A new leader must appear within 2 s, and every acknowledged write must then be readable. The old leader is restarted and must catch up until all three stores hold identical contents. A typical run prints:
+
+  ```
+  failover: new leader 3 elected 483 ms after stopping 2; 10 client retries
+  ```
+
+- **`FollowerCatchUpIT`.** A stopped follower misses about 3 MB of writes and two deletes, then catches up to exactly the leader's contents. A second test stops all three nodes and restarts them; every write survives.
+- **`LinearizableReadIT`.** One client writes increasing values to a key while three others read it from the leader. A read must never return a value older than the newest write acknowledged before the read began. Reads sent to followers are redirected.
+- **`PackagedJarIT`** runs three separate `java -jar ... node` processes, finds the leader through `INFO cluster`, kills it, writes through the new leader, and restarts the old one. It must catch up and redirect to the new leader.
+
+**What `LinearizableReadIT` can't see.** On a healthy leader, a read served without ReadIndex would still be fresh, so this test would pass without the check. The case ReadIndex exists for is a deposed leader that doesn't know it yet. `RaftServerTest.aCutOffLeaderIsReplacedAndItsUncommittedWriteFails` cuts a leader off with the in-memory network and checks that its reads and writes fail. The simulator checks every read against the acknowledged writes.
+
+**Planted bugs.** As with the core, bugs were planted in the runtime and the transport one at a time. All eight were caught:
+
+| Planted bug | Caught by |
+|---|---|
+| A write is answered with whatever entry applies at its index, whatever the term | `aCutOffLeaderIsReplacedAndItsUncommittedWriteFails` |
+| Pending reads survive a lost leadership | `aCutOffLeaderIsReplacedAndItsUncommittedWriteFails` |
+| The stored commit index isn't raised to the store's applied index on restart | `aRestartResumesFromTheStoreWithoutReapplying`, `aStateMachineAheadOfTheLogIsRefused` |
+| One event per round instead of a batch | `proposalsThatArriveTogetherShareOneLogSync` |
+| `send` waits for room in the peer's queue | `sendingNeverBlocksAndAPeerThatStopsReadingIsReconnected` |
+| No stall detection for a peer that stops reading | `sendingNeverBlocksAndAPeerThatStopsReadingIsReconnected` |
+| Messages for another node, or from a stranger, are delivered | `messagesForAnotherNodeOrFromAStrangerAreDropped` |
+| No frame size limit | `aMalformedFrameClosesOnlyThatConnection` |

@@ -142,7 +142,7 @@ class FileRaftStorageTest {
 
     @Test
     void aSecondOpenOfTheSameDirectoryFails() throws IOException {
-        try (FileRaftStorage s = open()) {
+        try (FileRaftStorage _ = open()) {
             assertThatThrownBy(this::open).isInstanceOf(IOException.class).hasMessageContaining("locked");
         }
         open().close();

@@ -3,7 +3,7 @@
 A crash-safe, persistent key-value store built from scratch in Java 25 on a log-structured merge-tree, the design behind LevelDB, RocksDB and Cassandra. It speaks the Redis protocol, so `redis-cli` and Redis client libraries work against it unchanged. No runtime dependencies.
 
 [![CI](https://github.com/surya-8143/lsm-kv/actions/workflows/ci.yml/badge.svg)](https://github.com/surya-8143/lsm-kv/actions/workflows/ci.yml)
-[![Line coverage](https://img.shields.io/badge/line%20coverage-93%25-brightgreen)](docs/TESTING.md)
+[![Line coverage](https://img.shields.io/badge/line%20coverage-92%25-brightgreen)](docs/TESTING.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Java 25](https://img.shields.io/badge/Java-25-orange)](https://adoptium.net/)
 
@@ -16,8 +16,9 @@ A crash-safe, persistent key-value store built from scratch in Java 25 on a log-
 - **Built and tested from first principles:**
   - Hand-written core: skip list, write-ahead log, SSTables, LRU cache, loser-tree merge and compaction.
   - Tests: model-based tests against a `TreeMap` oracle, crash and power-loss tests, fuzzing.
-  - 93% line coverage.
-- **Raft consensus written from scratch** as a deterministic state machine, ready for replication in `v1.1`. A simulator runs thousands of seeded 3- and 5-node clusters through crashes, partitions and lost, duplicated and reordered messages, and checks Raft's safety properties after every step. It catches all seven bugs planted to test it.
+  - 92% line coverage.
+- **Replicated across three nodes with Raft written from scratch.** Kill the leader and a new one takes over in under half a second; in a 10,000-write failover test no acknowledged write was lost, and the old leader rejoined with identical contents. Reads are linearizable (ReadIndex), and each replicated write costs one fsync, not two. [Replication](#replication).
+- **Raft tested by deterministic simulation.** The consensus core is a pure state machine. A simulator runs thousands of seeded 3- and 5-node clusters through crashes, partitions and lost, duplicated and reordered messages, and checks Raft's safety properties after every step. It catches all seven bugs planted to test it.
 
 ## Status
 
@@ -30,7 +31,7 @@ A crash-safe, persistent key-value store built from scratch in Java 25 on a log-
 | `v0.2` | Leveled compaction (universal as an option), background flush and compaction with write stalls, lock-free memtable reads, write/space amplification metrics | done |
 | `v1.0` | Redis-protocol server, baselines (RocksDB, Bitcask), benchmarks, documentation | done |
 | Phase 7 | Raft core written from scratch (pre-vote, check-quorum, flow control, ReadIndex) as a deterministic state machine, with a deterministic cluster simulator and scenario tests | done |
-| `v1.1` | 3-node replication: the Raft runtime, a file-backed Raft log, TCP transport, cluster mode in the server | planned |
+| `v1.1` | 3-node replication: the Raft runtime, a file-backed Raft log, TCP transport, cluster mode in the server | done |
 
 ## Architecture
 
@@ -48,7 +49,7 @@ flowchart LR
     api -- "get / scan" --> read["memtable → Bloom filter → block cache → SSTable"]
 ```
 
-A write is appended to the write-ahead log, fsynced according to the sync policy, and applied to an in-memory skip list. When the skip list reaches 4 MiB it is frozen and a background thread writes it out as a sorted, immutable SSTable, then merges tables down a hierarchy of levels (compaction) so that reads touch few files. A read checks the memtables, then each level's candidate table, skipping tables whose Bloom filter says the key is absent and serving hot blocks from an LRU cache. The MANIFEST records which tables form the store; replacing it by an atomic rename is the commit point of every flush and compaction, so a crash at any moment recovers to a consistent state. [DESIGN.md](docs/DESIGN.md) explains each part; [FORMATS.md](docs/FORMATS.md) specifies every byte on disk.
+A write is appended to the write-ahead log, fsynced according to the sync policy, and applied to an in-memory skip list. When the skip list reaches 4 MiB it is frozen and a background thread writes it out as a sorted, immutable SSTable, then merges tables down a hierarchy of levels (compaction) so that reads touch few files. A read checks the memtables, then each level's candidate table, skipping tables whose Bloom filter says the key is absent and serving hot blocks from an LRU cache. The MANIFEST records which tables form the store; replacing it by an atomic rename is the commit point of every flush and compaction, so a crash at any moment recovers to a consistent state. In a cluster, a write first goes through a replicated Raft log and reaches the store once a majority has it ([Replication](#replication)). [DESIGN.md](docs/DESIGN.md) explains each part; [FORMATS.md](docs/FORMATS.md) specifies every byte on disk.
 
 ## Quickstart
 
@@ -62,7 +63,7 @@ Requires JDK 25. The Maven Wrapper downloads Maven itself.
 ### Run the server
 
 ```
-java -jar core/target/lsm-kv-core-1.0.0.jar server --dir data --fsync always
+java -jar core/target/lsm-kv-core-1.1.0.jar server --dir data --fsync always
 redis-cli -p 6380 set hello world
 redis-cli -p 6380 get hello
 ```
@@ -102,22 +103,103 @@ try (LsmStore store = LsmStore.open(Path.of("data"), Options.builder()
 }
 ```
 
-Keys and values are byte arrays, ordered as unsigned bytes. Install the jar into your local Maven repository with `./mvnw -B install -DskipTests` and depend on `io.github.surya-8143:lsm-kv-core:1.0.0`.
+Keys and values are byte arrays, ordered as unsigned bytes. Install the jar into your local Maven repository with `./mvnw -B install -DskipTests` and depend on `io.github.surya-8143:lsm-kv-core:1.1.0`.
 
 ### Inspect a store
 
 ```
-java -jar core/target/lsm-kv-core-1.0.0.jar stats <store dir>
-java -jar core/target/lsm-kv-core-1.0.0.jar dump-manifest <store dir>
-java -jar core/target/lsm-kv-core-1.0.0.jar dump-sst <store dir>/000005.sst
+java -jar core/target/lsm-kv-core-1.1.0.jar stats <store dir>
+java -jar core/target/lsm-kv-core-1.1.0.jar dump-manifest <store dir>
+java -jar core/target/lsm-kv-core-1.1.0.jar dump-sst <store dir>/000005.sst
 ```
 
 `stats` prints each level's files, bytes and key range, the logs, and the space amplification. All three only read: none of them opens the store, so they replay no log and start no compaction.
+
+## Replication
+
+Three nodes form a cluster. Each one runs the Redis-protocol server in front of its own copy of the store, and a Raft log in front of that copy. Clients talk to the leader; followers answer `-NOTLEADER host:port` with the leader's address, as Redis Cluster answers `MOVED`.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant L as Leader
+    participant F1 as Follower
+    participant F2 as Follower
+    C->>L: SET k v
+    L->>L: append to the Raft log, fsync
+    par
+        L->>F1: AppendEntries
+    and
+        L->>F2: AppendEntries
+    end
+    F1->>F1: append, fsync
+    F1-->>L: ok
+    Note over L: 2 of 3 have it on disk: committed
+    L->>L: apply to the store
+    L-->>C: +OK
+    F2-->>L: ok (not needed)
+```
+
+- **A write is acknowledged** once a majority has it in its Raft log on disk and the leader has applied it. The cluster keeps working, and loses nothing acknowledged, while any one of the three nodes is down.
+- **Reads are linearizable.** The leader confirms with a majority that it still leads (ReadIndex) before it reads, so a deposed leader can't return stale data.
+- **One fsync per write.** The Raft log is the only log synced. Each applied entry writes its effects and the log index in one atomic batch, so after a crash the store knows exactly which entries to re-apply.
+- **Pipelining still works.** Replies leave in order, and a connection always sees its own earlier writes.
+
+[DESIGN.md, chapter 9](docs/DESIGN.md#9-replication-the-raft-runtime-and-cluster-mode) explains the runtime; chapter 8 covers the Raft core.
+
+<!-- Failover demo GIF goes here: docs/img/failover.gif -->
+
+### Try failover
+
+The scripts start three nodes on this machine. Node N serves clients on port 638N and talks Raft on port 700N. Its data goes in `data/cluster/nN` and its logs in `cluster-logs/`. Use `scripts/cluster.sh` the same way in Bash.
+
+```
+.\mvnw.cmd -B -DskipTests package
+.\scripts\cluster.ps1 start
+.\scripts\cluster.ps1 status
+```
+
+```
+node   pid client         role     term leader         commit applied
+----   --- ------         ----     ---- ------         ------ -------
+   1 18548 127.0.0.1:6381 follower 1    127.0.0.1:6382 1      1
+   2 25528 127.0.0.1:6382 leader   1    127.0.0.1:6382 1      1
+   3 23780 127.0.0.1:6383 follower 1    127.0.0.1:6382 1      1
+```
+
+Write through the leader (node 2 here), kill it, and watch another node take over:
+
+```
+redis-cli -p 6382 set hello world
+redis-cli -p 6381 get hello           # (error) NOTLEADER 127.0.0.1:6382
+.\scripts\cluster.ps1 kill 2          # like kill -9
+.\scripts\cluster.ps1 status          # node 1 or 3 leads, in term 2
+redis-cli -p 6383 get hello           # from the new leader (or follow its NOTLEADER)
+.\scripts\cluster.ps1 start 2         # node 2 rejoins as a follower and catches up
+.\scripts\cluster.ps1 stop
+```
+
+To run a node by hand, list every node in `--peers` as `id=host:raftPort/clientPort`:
+
+```
+java -jar core/target/lsm-kv-core-1.1.0.jar node --id 1 --peers 1=127.0.0.1:7001/6381,2=127.0.0.1:7002/6382,3=127.0.0.1:7003/6383
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--id` | (required) | this node's id in `--peers` |
+| `--peers` | (required) | every node, this one included |
+| `--dir` | `data/n<id>` | the node's store and Raft log |
+| `--bind` | the node's host in `--peers` | address to listen on, for clients and Raft |
+| `--cache-mb` | `64` | block cache size |
+
+`--port` and `--fsync` don't apply: the ports come from `--peers`, and durability from the Raft log. `INFO cluster` shows the node's role, term, leader, and commit and applied indexes.
 
 ## Features and commands
 
 - **Store:** put, get, delete, atomic write batches, ordered range scans (weakly consistent, never torn), three sync policies, leveled or universal compaction, Bloom filters, block cache, write stalls, sticky background errors, offline inspection tools.
 - **Server commands:** `GET`, `SET` (`NX`/`XX`), `DEL`, `EXISTS`, `MGET`, `MSET`, `RANGE start end [LIMIT n]` (an ordered scan; `-` and `+` mean unbounded), `PING`, `ECHO`, `INFO` (server, stats and storage sections), `QUIT`, plus enough of `COMMAND`, `CONFIG GET` and `CLIENT` for `redis-benchmark` and Jedis.
+- **Cluster mode:** writes and linearizable reads through the leader; followers redirect with `-NOTLEADER host:port`; a request that can't reach a majority within 5 s gets `-TIMEOUT`; `INFO cluster` reports the node's Raft state.
 - **Server behaviour:** pipelining; backpressure (a client that doesn't read its replies is paused at 32 MiB of unsent output and closed at 256 MiB); `MGET`/`RANGE` replies capped at 256 MiB; protocol errors answered like Redis, then the connection closed.
 
 ## Benchmarks
@@ -173,7 +255,7 @@ Redis keeps everything in memory. LSM-KV keeps its data on disk behind a 64 MiB 
 
 ## Correctness and testing
 
-522 unit and 29 integration tests run on every build on Linux and Windows, with a JaCoCo gate (line coverage 93%). A nightly job runs the larger sizes. Details: [docs/TESTING.md](docs/TESTING.md).
+574 unit and 41 integration tests run on every build on Linux and Windows, with a JaCoCo gate (line coverage 92%). A nightly job runs the larger sizes. Details: [docs/TESTING.md](docs/TESTING.md).
 
 - **Model-based:** random sequences of puts, deletes, batches, scans, flushes, compactions and reopens must behave exactly like a `TreeMap`, under 24 configurations (jqwik, with shrinking).
 - **Process crashes:** a child JVM writes and acknowledges; the test kills it (`SIGKILL` / `TerminateProcess`) or halts it at an injected crash point, reopens the store, and checks that every acknowledged write survived and nothing else appeared.
@@ -181,6 +263,7 @@ Redis keeps everything in memory. LSM-KV keeps its data on disk behind a 64 MiB 
 - **Layout invariants:** every MANIFEST the store commits is read back from disk and checked.
 - **Concurrency:** writers, readers and scanners run during constant flushes and compactions; values never go backwards and scans stay sorted.
 - **Raft:** a deterministic simulator runs whole clusters in one thread, 100 seeds per build and 10,000 nightly. It injects crashes, partitions and lost, delayed, duplicated and reordered messages, and checks Election Safety, Log Matching, Leader Completeness, State Machine Safety and linearizable reads after every step. Any failure replays from its seed. Scenario tests replay the classic cases by hand, including the Raft paper's Figure 8.
+- **Replication on real nodes:** three nodes over TCP; the leader is stopped in the middle of 10,000 writes and no acknowledged write is lost; a follower that missed 3 MB catches up; a read on the leader never misses a write acknowledged before it began; three `java -jar` processes survive killing the leader. Eight bugs planted in the Raft thread and the transport are all caught.
 - **Server:** the RESP parser is fuzzed across random TCP splits, and the server is tested with a real client (Jedis), 200 concurrent clients, 10,000-command pipelines, clients that never read, and kill-and-restart under each fsync mode.
 
 ## Design decisions
@@ -193,13 +276,15 @@ Each is argued, with the alternatives, in [docs/DESIGN.md](docs/DESIGN.md):
 - reference-counted versions so compaction never deletes a file a reader still uses;
 - leveled compaction by default, universal as an option, both measured;
 - one event-loop thread with backpressure, rather than a thread per connection;
-- Raft as a pure state machine with no threads, clocks or I/O (as in etcd), so a simulator can test it deterministically.
+- Raft as a pure state machine with no threads, clocks or I/O (as in etcd), so a simulator can test it deterministically;
+- one fsync per replicated write: the store isn't synced, and the applied index rides in the same atomic batch as each entry's effects;
+- a FIFO of reply slots per connection, so pipelined replies stay in order while Raft completes them out of order.
 
 ## Limitations and future work
 
-- Single node until `v1.1`. The Raft core is built and tested, but the server doesn't use it yet.
+- **Replication:** no Raft log snapshots (the log grows, and a new node replays all of it), static membership, all reads and writes through the leader, and no client de-duplication (a write retried after a timeout may apply twice; `SET`, `DEL` and `MSET` end in the same state either way).
 - The server runs every command on one thread; a block-cache miss stalls all clients for one disk read.
-- No TTLs, transactions (`MULTI`), pub/sub or RESP3; no authentication or TLS (the server binds to localhost by default).
+- No TTLs, transactions (`MULTI`), pub/sub or RESP3; no authentication or TLS on the client or Raft ports (both bind to localhost by default).
 - No compression, no snapshots or point-in-time reads, no key-value separation for large values.
 - One background thread does all flushes and compactions, so a long compaction delays the next flush (as in LevelDB).
 - Writes don't get faster with more threads: one writer at a time keeps memtable reads lock-free. RocksDB's concurrent memtable inserts are the fix.
@@ -211,11 +296,12 @@ Each is argued, with the alternatives, in [docs/DESIGN.md](docs/DESIGN.md):
 core/      the store and the server; no runtime dependencies
   memtable/  wal/  sstable/  bloom/  cache/  iterator/  version/  compaction/
   server/    RESP parser, commands, event loop
-  raft/      the Raft core: elections, replication, ReadIndex (no I/O)
-  cli/       server, stats, dump-manifest, dump-sst
+  raft/      the Raft core (no I/O) and its runtime: thread, file-backed log, TCP transport, state machine
+  cluster/   a node: the store, Raft and the server wired together
+  cli/       server, node, stats, dump-manifest, dump-sst
   env/       file-system abstraction (fault injection plugs in here)
 bench/     DbBench, JMH micro-benchmarks, baselines: RocksDB, Bitcask, an in-memory map
-scripts/   benchmark runners (Windows and WSL) and the chart script
+scripts/   the three-node cluster scripts, benchmark runners (Windows and WSL) and the chart script
 docs/      DESIGN, FORMATS, TESTING, BENCHMARKS
 ```
 
@@ -226,7 +312,7 @@ docs/      DESIGN, FORMATS, TESTING, BENCHMARKS
 - [mini-lsm](https://skyzh.github.io/mini-lsm/), a course on building an LSM-tree
 - [Bitcask: A Log-Structured Hash Table for Fast Key/Value Data](https://riak.com/assets/bitcask-intro.pdf)
 - [Redis serialization protocol specification](https://redis.io/docs/latest/develop/reference/protocol-spec/)
-- [In Search of an Understandable Consensus Algorithm (Raft)](https://raft.github.io/raft.pdf), [etcd/raft](https://github.com/etcd-io/raft) and [MIT 6.5840](https://pdos.csail.mit.edu/6.824/), for the Raft core and `v1.1`
+- [In Search of an Understandable Consensus Algorithm (Raft)](https://raft.github.io/raft.pdf), [etcd/raft](https://github.com/etcd-io/raft) and [MIT 6.5840](https://pdos.csail.mit.edu/6.824/), for the Raft core and the replication
 
 ## License
 

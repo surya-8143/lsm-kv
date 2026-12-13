@@ -332,7 +332,7 @@ Redis does this differently. It keeps running a pipelining client's commands and
 
   Nothing else may be called between `ready()` and `advance()`; the core throws if it is.
 - **Persisting before sending is what makes crashes safe.** A vote or an acknowledgement is a promise about the node's disk, such as "I voted for node 3 in term 7" or "I hold entry 42". If the message left first and the node then crashed, it could restart without that state and break the promise.
-- **One core, two drivers.** The same code runs in the simulator now and in the server in Phase 8. The server adds a thread, a timer, a file-backed log and TCP.
+- **One core, two drivers.** The same code runs in the simulator and in the server. The server adds a thread, a timer, a file-backed log and TCP ([chapter 9](#9-replication-the-raft-runtime-and-cluster-mode)).
 
 **Roles.** A node starts as a follower, in the term and with the vote and log its storage holds:
 
@@ -362,7 +362,7 @@ With pre-vote turned off, an election timeout leads straight to Candidate.
 
 | Figure 2 | Here |
 |---|---|
-| **State:** persistent `currentTerm`, `votedFor`, `log[]` | `HardState(term, votedFor, commit)` and the log's unpersisted entries. The caller writes them from each `Ready` before sending its messages ([RaftCore.java:344](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L344)). `commit` is persisted too; see below. |
+| **State:** persistent `currentTerm`, `votedFor`, `log[]` | `HardState(term, votedFor, commit)` and the log's unpersisted entries. The caller writes them from each `Ready` before sending its messages ([RaftCore.java:344](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L344)). `commit` rides along, but the runtime saves it only with a term or vote change; see below. |
 | Volatile `commitIndex`, `lastApplied` | `commit` and `applied`. `applied` moves when the caller calls `advance` after applying a Ready's entries ([RaftCore.java:362](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L362)). |
 | Leaders: `nextIndex[]`, `matchIndex[]` | `Progress.next` and `Progress.match`, plus the replication mode and the window of messages in flight ([RaftCore.java:130](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L130)) |
 | **AppendEntries** arguments | `AppendEntries(term, from, to, prevIndex, prevTerm, entries, commit, readCtx)`. `readCtx` is for ReadIndex. |
@@ -381,7 +381,7 @@ With pre-vote turned off, an election timeout leads straight to Candidate.
 | **Candidates:** increment the term, vote for self, reset the timer, send RequestVote | `campaign` ([RaftCore.java:510](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L510)) |
 | Candidates: a majority makes a leader; AppendEntries from a new leader makes a follower; a timeout starts a new election | `tallyAndAct` ([RaftCore.java:561](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L561)), [RaftCore.java:593](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L593), and `tick()` |
 | **Leaders:** on election, send heartbeats, and repeat them when idle | `becomeLeader` sends every follower its no-op ([RaftCore.java:457](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L457)). Heartbeats go out every `heartbeatTicks` ([RaftCore.java:660](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L660)). |
-| Leaders: on a client command, append it and respond after it is applied | `propose` ([RaftCore.java:281](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L281)). In Phase 8 the runtime answers once the entry is applied with the term it was proposed in. |
+| Leaders: on a client command, append it and respond after it is applied | `propose` ([RaftCore.java:281](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L281)). The runtime answers once an entry is applied at that index with the term it was proposed in. |
 | Leaders: if `lastIndex ≥ nextIndex`, send entries from `nextIndex`. On success, update `nextIndex` and `matchIndex`; on an inconsistency, decrement `nextIndex` and retry. | `replicate` and `sendAppend` ([RaftCore.java:695](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L695)), and the reply handling at [RaftCore.java:739](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L739). The leader jumps using the conflict hints instead of decrementing. |
 | Leaders: if some `N > commitIndex` has a majority with `matchIndex ≥ N` and `log[N].term == currentTerm`, set `commitIndex = N` | `maybeCommit` ([RaftCore.java:796](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftCore.java#L796)). The term check is the Figure 8 rule. |
 
@@ -415,7 +415,7 @@ With pre-vote turned off, an election timeout leads straight to Candidate.
   3. The runtime serves the read after applying that far.
 
   A new leader first waits for its no-op to commit, because until then it doesn't know its commit index. One confirmation covers every read registered before it, so reads are batched. A deposed leader never gets its majority, so it never answers.
-- **The commit index is persisted**, as in etcd. A restarted node then re-applies its committed entries at once, without waiting to hear from a leader.
+- **The commit index travels in the hard state**, as in etcd, but Figure 2 lists it as volatile, and the runtime treats it that way: it rewrites the hard state only when the term or vote changes ([chapter 9](#9-replication-the-raft-runtime-and-cluster-mode)). A restarted node starts from the larger of the stored commit index and the store's applied index, and learns the rest from the leader.
 
 **How it is tested** ([TESTING.md](TESTING.md#raft-deterministic-simulation)):
 - **Unit tests** check each rule on hand-built inputs.
@@ -427,10 +427,84 @@ With pre-vote turned off, an election timeout leads straight to Candidate.
 - **Threads and timers inside the Raft code**, as most course implementations do it. That is quicker to write, but the outcome depends on thread scheduling. A bug seen once in a thousand runs can't be replayed, and tests have to sleep.
 - **Multi-Paxos** gives the same guarantees, but the paper leaves the log and leader election to the implementer. Raft's single leader with a log maps directly onto a replicated write-ahead log.
 - **Lease-based reads** (etcd's `ReadOnlyLeaseBased`) skip the round trip per batch of reads. They are correct only while clocks drift less than the lease margin. ReadIndex costs one heartbeat round and assumes nothing about clocks.
-- **Testing real processes over a real network**, Jepsen style, is closer to production but slow and not reproducible. The simulator runs 10,000 seeds of 2,000 steps each in 16 seconds and replays any failure from its seed. Phase 8 adds tests on real nodes as well.
+- **Testing real processes over a real network**, Jepsen style, is closer to production but slow and not reproducible. The simulator runs 10,000 seeds of 2,000 steps each in 16 seconds and replays any failure from its seed. Real nodes over TCP are tested as well (chapter 9), but for behaviour under failover, not for rare interleavings.
 
 **Trade-offs and limits.**
 - **Static membership:** the voters are fixed in the configuration. There is no leadership transfer and there are no learners.
 - **No log compaction or snapshots:** the log grows without bound, and a far-behind follower catches up from the start of the log.
 - **One leader for all writes:** a write costs a round trip to a majority, and the cluster takes writes at one node's rate.
-- **A Ready per input:** each one is persisted before its messages go out, so every round of messages waits for a disk write. Phase 8 syncs once per batch of events.
+- **Every round of messages waits for a disk write:** a Ready is persisted before its messages go out. The runtime takes up to 1,024 queued events per Ready, so a burst of writes shares one sync.
+
+## 9. Replication: the Raft runtime and cluster mode
+
+**Problem.** Chapter 8's core only decides. To replicate the store, something has to run it: a thread with a clock, a log on disk, a network, and a server that turns client commands into proposals and replies once they apply. The server's event loop, pipelining and reply order from chapter 7 must keep working, and the replicated store must not pay for durability twice.
+
+**Layers.** Three packages, wired so that each knows as little as possible about the others:
+
+```mermaid
+flowchart LR
+    client["Redis client"] -- RESP --> conn["Connection<br/>FIFO of reply slots"]
+    conn -- "write(args) · readBarrier()" --> node["ClusterNode<br/>(the Cluster interface)"]
+    node -- "propose · readIndex" --> rs["RaftServer thread<br/>RaftCore"]
+    rs -- "persist" --> log[("Raft log<br/>FileRaftStorage")]
+    rs -- "send" --> tcp["TcpTransport"]
+    tcp <-->|"AppendEntries · votes"| peers["other nodes"]
+    rs -- "apply" --> sm["KvStateMachine"]
+    sm --> store[("LsmStore<br/>SyncPolicy.NONE")]
+    conn -- "GET after the barrier" --> store
+```
+
+- `server` knows only the [`Cluster`](../core/src/main/java/io/github/surya_8143/lsmkv/server/Cluster.java) interface: a write or a read barrier returns a future of RESP bytes. It never imports `raft`.
+- `raft` reaches the store only through `WriteCommands`, the same code the single-node server runs, so `SET k v NX` means the same thing in both modes.
+- `cluster` ([`ClusterNode`](../core/src/main/java/io/github/surya_8143/lsmkv/cluster/ClusterNode.java)) opens the store, the Raft log and the transport, and maps Raft's failures to replies.
+
+**The Raft thread** ([RaftServer.java:228](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftServer.java#L228)):
+- **One thread owns the core.** Everything reaches it through one bounded queue: messages from the transport, proposals, reads and a stop request. Ticks come from the queue's poll deadline, every 10 ms, so elections time out after 100–200 ms. Time lost to a stall, such as a GC pause, is dropped rather than replayed as a burst of ticks that could start an election the moment the thread resumes.
+- **Each round** takes up to 1,024 waiting events, ticks if due, then handles every Ready in the order the core requires ([RaftServer.java:300](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftServer.java#L300)): persist, send, apply, answer reads, advance. Proposals that arrive together are persisted with one log sync and travel in shared messages. This is group commit, as in chapters 2 and 7.
+- **A write is answered when its entry applies.** Its future is filed under the index and term the proposal got. When an entry applies at that index with the same term, the future gets the state machine's reply. If the term differs, a new leader overwrote the entry, and the future fails with NOTLEADER. So a reply means the write is committed and in the local store.
+- **A read** gets a read index from the core (chapter 8's ReadIndex). Once a majority confirms it, the read waits in a priority queue until the node has applied that far. The core drops pending reads silently when it loses leadership, so after each round the thread fails them itself if the role or term changed.
+- **Any exception stops the node:** a failed fsync, a corrupt log entry, a store that can't write. Every waiting request fails, and `lsm-kv node` exits with status 1. As with the server's failed fsync, a node that can't trust its disk must not keep voting.
+
+**One fsync per write, not two** ([KvStateMachine.java:71](../core/src/main/java/io/github/surya_8143/lsmkv/raft/KvStateMachine.java#L71)):
+- **The problem is double logging.** The Raft log is already a write-ahead log, and the store has its own. Syncing both would double the cost of every write.
+- **The store runs with `SyncPolicy.NONE`;** only the Raft log is synced. Applying entry *i* writes the command's effects and `\0raft/applied = i` in one `WriteBatch`, so the store's applied index can never be ahead of, or behind, its data. If a crash loses unsynced store writes, the applied index goes back with them, and the node re-applies those entries from its log.
+- **Re-applying is exact, not merely idempotent.** The store after a crash is the state as of its applied index, so each entry runs again against the same data it saw the first time and gives the same result. `SET k v NX` and `DEL` behave too.
+- **Commit is saved lazily** ([RaftServer.java:332](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftServer.java#L332)). The hard state is rewritten only when the term or vote changes. A Ready that only moves the commit index costs no sync, and replacing the hard state costs a temporary file, a rename and a directory sync. On this machine a save of the log alone took 0.38–0.59 ms; with the hard state, 2.06–2.38 ms. A restarted node starts from the larger of the stored commit index and the store's applied index, and the leader tells it the rest.
+- **Commands are checked twice, with the same code.** The server validates a write before proposing it, so the log rarely holds a command that fails. If the store refuses one at apply time anyway (a key over the size limit, say), every node records the index without the effects and replies with the same error, so the replicas still agree.
+
+**Transport** ([`TcpTransport`](../core/src/main/java/io/github/surya_8143/lsmkv/raft/TcpTransport.java); the byte format is in [FORMATS.md](FORMATS.md#raft-messages)):
+- **The Raft thread never waits on the network.** `send` offers the message to the peer's queue (4,096 messages) and returns. When the queue is full the message is dropped, which Raft tolerates: heartbeats and flow control resend what still matters.
+- **One sender thread per peer** owns an outbound connection, so a pair of nodes uses one connection each way. A failed connect or write drops what is queued and retries after a backoff that doubles from 50 ms to 1 s.
+- **A peer that stops reading** would leave its sender blocked in `write` forever. If the queue has been full with no progress for 5 s, the next send closes the socket, which unblocks the writer.
+- **Limits:** a frame may carry at most 65 MiB, and a malformed one closes its connection. A command must fit in one log record, so the server refuses a bigger one before proposing it. Otherwise the log save would fail and stop the node.
+
+**Cluster mode in the server** ([Connection.java:190](../core/src/main/java/io/github/surya_8143/lsmkv/server/Connection.java#L190)):
+- **Three kinds of command.** Local ones (`PING`, `INFO`, ...) run at once. Writes (`SET`, `DEL`, `MSET`) are validated and proposed. Reads (`GET`, `MGET`, `EXISTS`, `RANGE`) wait for a read barrier, then run against the local store.
+- **A FIFO of reply slots per connection.** Futures complete on the Raft thread, in any order. Each completion is posted to the event loop (`runOnLoop`, then `selector.wakeup()`), which fills the slot. Replies leave from the head of the FIFO only, so pipelined replies keep their order.
+- **A connection sees its own writes.** A read runs only when its slot reaches the head, after every earlier write of that connection has applied. In the other direction, a write waits while an earlier read of the same connection is pending, so a pipelined `GET k` followed by `SET k v` returns the old value, as in Redis.
+- **Backpressure still holds.** A connection may have 1,024 replies outstanding. Beyond that, or past the output soft limit, the server stops reading from it, as in chapter 7.
+- **Followers redirect; they don't proxy.** A write or read sent to a follower gets `-NOTLEADER host:port`, the leader's client address, or `-NOTLEADER unknown` during an election, much like Redis Cluster's `MOVED`. The client reconnects and retries.
+- **Every request has a 5 s deadline.** A node cut off from the majority can't answer at all. A write that times out gets `-TIMEOUT ...; the write may still take effect`, because its entry may still commit.
+- **Keys starting with a zero byte are refused,** since `\0raft/applied` lives in the same keyspace. `INFO` reports the node's `role`, and its `cluster` section the term, leader, commit and applied indexes, log syncs and dropped messages.
+
+**Measured.** In `ClusterFailoverIT`, a client wrote 10,000 keys while the leader was stopped a third of the way through:
+- a new leader was elected 417 ms after the stop;
+- the client retried 10 times;
+- every acknowledged write was readable afterwards;
+- the old leader, restarted, caught up to identical contents.
+
+With the demo scripts, killing the leader process gave a new leader within a second as well.
+
+**Alternatives.**
+- **Followers proxy to the leader.** Clients would need no redirect logic, but every follower request would take an extra hop, and the follower would hold requests on the leader's behalf. Redirecting is simpler and is what Redis Cluster does.
+- **Lease reads or follower reads.** Both are cheaper, but they rely on clock bounds or give up linearizability; chapter 8 explains the ReadIndex choice.
+- **Keep the store's own log durable too.** Recovery would be simpler to reason about, but every write would pay two fsyncs. The applied index inside the same batch makes the second one unnecessary.
+- **Apply on a separate thread.** The Raft thread could keep replicating while the store applies. Applying is a memtable insert, so one thread is simpler and fast enough.
+- **gRPC or Netty for the transport:** runtime dependencies, which the project rules out.
+
+**Trade-offs and limits.**
+- **No snapshots.** The Raft log grows forever, and a new or wiped node replays it from the start. A restarted node re-applies only what its store lost.
+- **Static membership.** Nodes can't be added or removed while the cluster runs.
+- **No client de-duplication.** A write retried after a timeout can apply twice. `SET`, `DEL` and `MSET` reach the same final state either way, but a retried `SET NX` may answer nil for a write that took effect.
+- **All reads and writes go through the leader;** followers only redirect.
+- **No authentication or TLS,** on the client port or the Raft port.

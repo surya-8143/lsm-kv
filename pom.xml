@@ -6,7 +6,7 @@
 
   <groupId>io.github.surya-8143</groupId>
   <artifactId>lsm-kv-parent</artifactId>
-  <version>1.0.0</version>
+  <version>1.1.0</version>
   <packaging>pom</packaging>
 
   <name>LSM-KV</name>
