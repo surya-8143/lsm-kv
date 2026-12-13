@@ -44,6 +44,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
@@ -97,6 +99,11 @@ public final class LsmStore implements KvStore {
     private final ReentrantLock walLock = new ReentrantLock();
     private LogWriter log;
     private final WriteQueue writeQueue;
+    /**
+     * Stops the periodic syncer. Not {@code interrupt()}: an interrupt that reaches the syncer inside
+     * {@code FileChannel.force} closes the log's channel (PeriodicSyncCloseTest).
+     */
+    private final CountDownLatch stopPeriodicSync = new CountDownLatch(1);
     private final Thread periodicSyncer;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicReference<IOException> bgError = new AtomicReference<>();
@@ -643,7 +650,7 @@ public final class LsmStore implements KvStore {
             mutex.unlock();
         }
         if (periodicSyncer != null) {
-            periodicSyncer.interrupt();
+            stopPeriodicSync.countDown();
             joinUninterruptibly(periodicSyncer);
         }
         IOException failure = null;
@@ -1077,7 +1084,9 @@ public final class LsmStore implements KvStore {
         return Thread.ofPlatform().daemon().name("lsmkv-wal-sync").start(() -> {
             while (!closed.get()) {
                 try {
-                    Thread.sleep(interval);
+                    if (stopPeriodicSync.await(interval.toNanos(), TimeUnit.NANOSECONDS)) {
+                        return;
+                    }
                 } catch (InterruptedException e) {
                     return;
                 }
