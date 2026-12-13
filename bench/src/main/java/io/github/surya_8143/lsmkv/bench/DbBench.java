@@ -14,6 +14,7 @@ import io.github.surya_8143.lsmkv.wal.SyncPolicy;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
@@ -76,10 +77,12 @@ import org.HdrHistogram.Histogram;
  *     </ul></li>
  * </ul>
  *
- * <p>Write amplification is measured over the timed phase, from each store's own counters. Two space
- * figures: {@code space_amp} (LSM-KV only) is a full merge of the tables right after the run (see
- * {@link SpaceUsage}); {@code disk_amp}, comparable across stores, is every byte in the store's
- * directory divided by the live data's logical size ({@code --num} keys of 16 bytes plus the value).
+ * <p>Write amplification is measured over the timed phase, from each store's own counters. Space is
+ * measured after it, once background flushes and compactions have settled, so a run never catches a
+ * compaction with its inputs and outputs both on disk. Two space figures: {@code space_amp} (LSM-KV
+ * only) is a full merge of the tables (see {@link SpaceUsage}); {@code disk_amp}, comparable across
+ * stores, is every byte in the store's directory divided by the live data's logical size ({@code --num}
+ * keys of 16 bytes plus the value).
  *
  * Keys are {@code k%015d} of even numbers; absent keys use odd numbers, so they sort between present
  * ones. Per-thread latency histograms are merged at the end. Results are printed and, with
@@ -330,7 +333,10 @@ public final class DbBench {
     }
 
     private static Result result(Config config, Measured m, Map<String, Long> stats, KvStore store, Path dir)
-            throws IOException {
+            throws Exception {
+        // Outside the timed phase: let flushes and compactions finish, so the space figures describe a
+        // settled store rather than whatever a compaction happened to have on disk at that instant.
+        awaitIdle(store);
         SpaceUsage space = store instanceof LsmStore lsm ? lsm.spaceUsage() : null;
         return new Result(config, m.seconds, m.latency, stats, tableBytes(dir), space, directoryBytes(dir));
     }
@@ -505,11 +511,7 @@ public final class DbBench {
             return 0;
         }
         try (Stream<Path> files = Files.list(dir)) {
-            long total = 0;
-            for (Path p : files.filter(p -> p.toString().endsWith(".sst")).toList()) {
-                total += Files.size(p);
-            }
-            return total;
+            return sizeOf(files.filter(p -> p.toString().endsWith(".sst")).toList());
         }
     }
 
@@ -519,12 +521,24 @@ public final class DbBench {
             return 0;
         }
         try (Stream<Path> files = Files.walk(dir)) {
-            long total = 0;
-            for (Path p : files.filter(Files::isRegularFile).toList()) {
-                total += Files.size(p);
-            }
-            return total;
+            return sizeOf(files.filter(Files::isRegularFile).toList());
         }
+    }
+
+    /**
+     * The total size of {@code files}. A store can delete a file after it was listed (a compaction's
+     * input, a renamed {@code MANIFEST.tmp}, RocksDB's obsolete files); such a file counts as zero.
+     */
+    static long sizeOf(List<Path> files) throws IOException {
+        long total = 0;
+        for (Path p : files) {
+            try {
+                total += Files.size(p);
+            } catch (NoSuchFileException e) {
+                // Deleted between the listing and now: it no longer takes space.
+            }
+        }
+        return total;
     }
 
     private static String describe(Result r) {
