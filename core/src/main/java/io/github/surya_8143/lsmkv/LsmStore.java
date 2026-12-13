@@ -524,6 +524,24 @@ public final class LsmStore implements KvStore {
         return stats;
     }
 
+    /** One level of the table layout: how many tables it holds and their total size in bytes. */
+    public record LevelSummary(int level, int files, long bytes) {}
+
+    /** Returns every level's table count and size, level 0 first, from the current version. Cheap. */
+    public List<LevelSummary> levels() {
+        ensureOpen();
+        Version version = versions.acquireCurrent();
+        try {
+            List<LevelSummary> levels = new ArrayList<>(version.numLevels());
+            for (int level = 0; level < version.numLevels(); level++) {
+                levels.add(new LevelSummary(level, version.files(level).size(), version.levelBytes(level)));
+            }
+            return levels;
+        } finally {
+            version.unref();
+        }
+    }
+
     /**
      * Measures the tables' space amplification with a full merge of the current version (see
      * {@link SpaceUsage}). Writes still in a memtable are not counted; flush first for a complete
