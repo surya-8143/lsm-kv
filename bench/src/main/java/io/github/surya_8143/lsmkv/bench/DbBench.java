@@ -220,18 +220,19 @@ public final class DbBench {
         // machine state; runs from different sessions on a laptop can differ by 2x.
         List<Config> configs = new ArrayList<>();
         for (String store : list(flags, "store", "lsm")) {
-        for (String workload : list(flags, "workload", "fillrandom")) {
-            for (String sync : list(flags, "sync", "every")) {
-                for (String bloom : list(flags, "bloom-bits", "10")) {
-                    for (String cache : list(flags, "cache-mb", "64")) {
-                        for (String blockSize : list(flags, "block-size", "4096")) {
-                            for (String restart : list(flags, "restart-interval", "16")) {
-                                for (String threads : list(flags, "threads", "1")) {
-                                    for (String style : list(flags, "compaction", "leveled")) {
-                                        configs.add(new Config(store, workload, sync, Integer.parseInt(threads), num, reads,
-                                                valueSize, Integer.parseInt(bloom), Integer.parseInt(cache),
-                                                Integer.parseInt(blockSize), Integer.parseInt(restart),
-                                                CompactionStyle.valueOf(style.toUpperCase(Locale.ROOT)), baseDir));
+            for (String workload : list(flags, "workload", "fillrandom")) {
+                for (String sync : list(flags, "sync", "every")) {
+                    for (String bloom : list(flags, "bloom-bits", "10")) {
+                        for (String cache : list(flags, "cache-mb", "64")) {
+                            for (String blockSize : list(flags, "block-size", "4096")) {
+                                for (String restart : list(flags, "restart-interval", "16")) {
+                                    for (String threads : list(flags, "threads", "1")) {
+                                        for (String style : list(flags, "compaction", "leveled")) {
+                                            configs.add(new Config(store, workload, sync, Integer.parseInt(threads), num, reads,
+                                                    valueSize, Integer.parseInt(bloom), Integer.parseInt(cache),
+                                                    Integer.parseInt(blockSize), Integer.parseInt(restart),
+                                                    CompactionStyle.valueOf(style.toUpperCase(Locale.ROOT)), baseDir));
+                                        }
                                     }
                                 }
                             }
@@ -239,7 +240,6 @@ public final class DbBench {
                     }
                 }
             }
-        }
         }
         for (Config config : configs) {
             if (config.store().equals("bitcask") && config.workload().startsWith("scan")) {

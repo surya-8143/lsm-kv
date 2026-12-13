@@ -14,6 +14,7 @@
 # Settings, as environment variables (defaults = the benchmark in the project plan):
 #   FSYNC=everysec   always | everysec | no
 #   REQUESTS=1000000 CLIENTS=50 PIPELINE=16 KEYSPACE=1000000 VALUE_SIZE=3 (redis-benchmark's default)
+#   REDIS_PORT=6379 LSM_PORT=6380; both must be free (Ubuntu's redis-server service takes 6379)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -24,8 +25,8 @@ CLIENTS="${CLIENTS:-50}"
 PIPELINE="${PIPELINE:-16}"
 KEYSPACE="${KEYSPACE:-1000000}"
 VALUE_SIZE="${VALUE_SIZE:-3}"
-REDIS_PORT=6379
-LSM_PORT=6380
+REDIS_PORT="${REDIS_PORT:-6379}"
+LSM_PORT="${LSM_PORT:-6380}"
 
 case "$FSYNC" in always|everysec|no) ;; *) echo "FSYNC must be always, everysec or no" >&2; exit 2 ;; esac
 for tool in redis-server redis-cli redis-benchmark; do
@@ -57,6 +58,26 @@ wait_for_ping() {
   return 1
 }
 
+# A server that was already running would answer in place of ours, with its own settings.
+check_port_free() {
+  local port=$1
+  if redis-cli -p "$port" ping >/dev/null 2>&1; then
+    echo "something already answers on port $port. Installing redis-server on Ubuntu starts a service" >&2
+    echo "on 6379; stop it with: sudo systemctl disable --now redis-server (or set REDIS_PORT/LSM_PORT)" >&2
+    exit 2
+  fi
+}
+
+# Both servers report their process id in INFO; make sure the one answering is the one started here.
+check_is_ours() {
+  local port=$1 pid=$2 actual
+  actual="$(redis-cli -p "$port" info server | tr -d '\r' | awk -F: '$1 == "process_id" {print $2}')"
+  if [ "$actual" != "$pid" ]; then
+    echo "port $port is answered by process ${actual:-?}, not the server started here ($pid)" >&2
+    exit 1
+  fi
+}
+
 echo "Building LSM-KV..."
 JAVA_HOME="$JAVA_HOME" ./mvnw -B -q -pl core -am compile
 
@@ -72,6 +93,8 @@ JAVA_HOME="$JAVA_HOME" ./mvnw -B -q -pl core -am compile
 } > "$OUT/env.txt"
 cat "$OUT/env.txt"
 
+check_port_free "$REDIS_PORT"
+check_port_free "$LSM_PORT"
 redis-server --port "$REDIS_PORT" --dir "$WORK/redis" --appendonly yes --appendfsync "$FSYNC" --save "" \
   --daemonize no > "$OUT/redis-server.log" 2>&1 &
 REDIS_PID=$!
@@ -80,6 +103,8 @@ REDIS_PID=$!
 LSM_PID=$!
 wait_for_ping "$REDIS_PORT"
 wait_for_ping "$LSM_PORT"
+check_is_ours "$REDIS_PORT" "$REDIS_PID"
+check_is_ours "$LSM_PORT" "$LSM_PID"
 
 for target in redis:$REDIS_PORT lsmkv:$LSM_PORT; do
   name=${target%%:*}
