@@ -42,7 +42,20 @@ public final class NioEnv implements Env {
     @Override
     public WritableFile newWritableFile(Path path) throws IOException {
         return new NioWritableFile(FileChannel.open(path,
-                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING));
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING), 0);
+    }
+
+    @Override
+    public WritableFile openAppendable(Path path) throws IOException {
+        FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE);
+        try {
+            long size = channel.size();
+            channel.position(size);
+            return new NioWritableFile(channel, size);
+        } catch (IOException | RuntimeException e) {
+            channel.close();
+            throw e;
+        }
     }
 
     @Override
@@ -182,8 +195,9 @@ public final class NioEnv implements Env {
         private final FileChannel channel;
         private long size;
 
-        NioWritableFile(FileChannel channel) {
+        NioWritableFile(FileChannel channel, long size) {
             this.channel = channel;
+            this.size = size;
         }
 
         @Override

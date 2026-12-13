@@ -35,6 +35,11 @@ public class ForwardingEnv implements Env {
     }
 
     @Override
+    public WritableFile openAppendable(Path path) throws IOException {
+        return delegate.openAppendable(path);
+    }
+
+    @Override
     public RandomReadFile openRandomRead(Path path) throws IOException {
         return delegate.openRandomRead(path);
     }

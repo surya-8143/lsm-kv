@@ -12,6 +12,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -58,6 +59,29 @@ class NioEnvTest {
             out.append(utf8("x"));
         }
         assertThat(env.size(file)).isEqualTo(1);
+    }
+
+    @Test
+    void openAppendableContinuesAtTheEndEvenAfterATruncation() throws IOException {
+        Path file = dir.resolve("a.bin");
+        try (WritableFile out = env.newWritableFile(file)) {
+            out.append(utf8("hello"));
+        }
+        try (WritableFile out = env.openAppendable(file)) {
+            assertThat(out.size()).isEqualTo(5);
+            out.append(utf8("world"));
+            out.sync();
+            assertThat(out.size()).isEqualTo(10);
+        }
+        assertThat(Bytes.string(readSequentially(file))).isEqualTo("helloworld");
+
+        env.truncate(file, 3);
+        try (WritableFile out = env.openAppendable(file)) {
+            assertThat(out.size()).isEqualTo(3);
+            out.append(utf8("p"));
+        }
+        assertThat(Bytes.string(readSequentially(file))).isEqualTo("help");
+        assertThatThrownBy(() -> env.openAppendable(dir.resolve("missing"))).isInstanceOf(NoSuchFileException.class);
     }
 
     @Test

@@ -16,6 +16,14 @@ public interface Env {
     /** Creates {@code path}, or truncates it if it exists, and opens it for appending. */
     WritableFile newWritableFile(Path path) throws IOException;
 
+    /**
+     * Opens the existing file {@code path} for appending after its current end. Its {@link
+     * WritableFile#size()} starts at the file's length.
+     *
+     * @throws java.nio.file.NoSuchFileException if {@code path} doesn't exist
+     */
+    WritableFile openAppendable(Path path) throws IOException;
+
     /** Opens {@code path} for thread-safe positional reads. */
     RandomReadFile openRandomRead(Path path) throws IOException;
 

@@ -143,6 +143,23 @@ The benchmark baseline [`BitcaskStore`](../bench/src/main/java/io/github/surya_8
 
 The server (Phase 6) adds no on-disk format. Its wire protocol is RESP2, as specified by Redis.
 
-## Raft files *(planned, Phase 8)*
+## Raft files
 
-`hardstate` (`| term u64 | votedFor i32 | commit u64 |`) and `log` (`| index u64 | term u64 | command |` per entry), both as framed records.
+A cluster node keeps its Raft state in `<dir>/raft/` ([`FileRaftStorage`](../core/src/main/java/io/github/surya_8143/lsmkv/raft/FileRaftStorage.java)), next to its store. Both files use the framed records above.
+
+```
+hardstate : one framed record | term u64 | votedFor i32 (-1 = none) | commit u64 |
+log       : one framed record per entry, in index order | index u64 | term u64 | command |
+LOCK      : held while a node has the directory open
+```
+
+- **Replacing the hard state:**
+  1. write `hardstate.tmp` and sync it;
+  2. rename it over `hardstate`;
+  3. sync the directory.
+
+  A crash leaves the old or the new hard state, never a mix. A leftover `hardstate.tmp` is deleted on open.
+- **The log only ever holds the current entries.** Removing a suffix, when a follower's log conflicts with its leader's, truncates the file at the first removed entry's record. The node keeps every record's offset in memory for this.
+- **Each save is durable in order:** truncate, then append the new entries and sync, then replace the hard state. So the commit index on disk never points past the log.
+- **Opening checks** every checksum. It also checks that entries run 1, 2, 3, ... with terms that never decrease, and that the commit index lies within the log. A torn last record is cut off. A damaged record followed by valid ones is corruption and fails the open.
+- **An empty command is the leader's no-op.** Phase 8's commands are encoded as `| argc u32 | (len varint | bytes) × argc |`.

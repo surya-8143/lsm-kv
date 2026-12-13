@@ -149,6 +149,27 @@ public final class FaultInjectionEnv implements Env {
         return tracked;
     }
 
+    /**
+     * Reopens a file for appending. A file this env hasn't seen since the last power loss counts as
+     * fully synced and durably created, which is what surviving a power loss means.
+     */
+    @Override
+    public synchronized WritableFile openAppendable(Path path) throws IOException {
+        checkPower();
+        WritableFile file = delegate.openAppendable(path);
+        FileState state = files.get(path);
+        if (state == null) {
+            state = new FileState();
+            state.length = file.size();
+            state.syncedLength = file.size();
+            state.creationDurable = true;
+            files.put(path, state);
+        }
+        TrackedFile tracked = new TrackedFile(file, state);
+        openHandles.add(tracked);
+        return tracked;
+    }
+
     @Override
     public RandomReadFile openRandomRead(Path path) throws IOException {
         return delegate.openRandomRead(path);

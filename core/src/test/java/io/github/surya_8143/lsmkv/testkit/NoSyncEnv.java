@@ -18,7 +18,15 @@ public final class NoSyncEnv extends ForwardingEnv {
 
     @Override
     public WritableFile newWritableFile(Path path) throws IOException {
-        WritableFile file = delegate.newWritableFile(path);
+        return withoutSync(delegate.newWritableFile(path));
+    }
+
+    @Override
+    public WritableFile openAppendable(Path path) throws IOException {
+        return withoutSync(delegate.openAppendable(path));
+    }
+
+    private static WritableFile withoutSync(WritableFile file) {
         return new WritableFile() {
             @Override
             public void append(byte[] data, int offset, int length) throws IOException {

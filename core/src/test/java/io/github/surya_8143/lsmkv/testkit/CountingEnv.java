@@ -58,6 +58,11 @@ public final class CountingEnv implements Env {
     }
 
     @Override
+    public WritableFile openAppendable(Path path) throws IOException {
+        return delegate.openAppendable(path);
+    }
+
+    @Override
     public SequentialFile openSequential(Path path) throws IOException {
         return delegate.openSequential(path);
     }
