@@ -1,5 +1,6 @@
 package io.github.surya_8143.lsmkv.raft;
 
+import io.github.surya_8143.lsmkv.util.FramedRecord;
 import java.io.Closeable;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -46,6 +47,13 @@ public final class RaftServer implements Closeable {
     static final int MAX_EVENTS_PER_ROUND = 1024;
 
     private static final int QUEUE_CAPACITY = 65_536;
+
+    /**
+     * The largest command a proposal may carry: a log record holds the entry's index and term plus the
+     * command, and must fit in one {@link FramedRecord}. A bigger entry would fail the log save and
+     * stop the node, so it is refused before it reaches the log.
+     */
+    public static final int MAX_COMMAND_BYTES = FramedRecord.MAX_PAYLOAD_BYTES - LogEntry.HEADER_BYTES;
 
     /**
      * What the node looks like from outside, as of the end of the Raft thread's latest round.
@@ -151,10 +159,15 @@ public final class RaftServer implements Closeable {
      * @return completes with the state machine's reply once the command is applied on this node; fails
      *     with {@link NotLeaderException} if this node isn't the leader, or if another leader's entry took
      *     the command's place (it then never takes effect)
+     * @throws IllegalArgumentException if the command is empty or longer than {@link #MAX_COMMAND_BYTES}
      */
     public CompletableFuture<byte[]> propose(byte[] command) {
         if (command.length == 0) {
             throw new IllegalArgumentException("an empty command is reserved for the leader's no-op");
+        }
+        if (command.length > MAX_COMMAND_BYTES) {
+            throw new IllegalArgumentException("command is %d bytes; the limit is %d"
+                    .formatted(command.length, MAX_COMMAND_BYTES));
         }
         CompletableFuture<byte[]> future = new CompletableFuture<>();
         submit(new Propose(command, future), future);

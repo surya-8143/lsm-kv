@@ -165,3 +165,23 @@ LOCK      : held while a node has the directory open
 - **Opening checks** every checksum. It also checks that entries run 1, 2, 3, ... with terms that never decrease, and that the commit index lies within the log. A torn last record is cut off. A damaged record followed by valid ones is corruption and fails the open.
 - **An empty command is the leader's no-op.** A client command is `| argc u32 | (len varint | bytes) × argc |`, with argc ≥ 1 and no trailing bytes ([`CommandCodec`](../core/src/main/java/io/github/surya_8143/lsmkv/raft/CommandCodec.java)): the arguments exactly as the client sent them, such as `SET k v NX`.
 - **The applied index lives in the store,** under the key `\0raft/applied` (8 bytes, big-endian), written in the same atomic batch as each entry's effects. Clients can't write keys starting with a zero byte in cluster mode.
+
+## Raft messages
+
+Nodes talk over TCP on their Raft port ([`TcpTransport`](../core/src/main/java/io/github/surya_8143/lsmkv/raft/TcpTransport.java)). Each node opens its own connection to each peer for what it sends, so a pair of nodes uses one connection each way. A connection carries frames, and each frame holds one message ([`MessageCodec`](../core/src/main/java/io/github/surya_8143/lsmkv/raft/MessageCodec.java)), big-endian:
+
+```
+frame             : | length u32 | message |                     (length ≤ 65 MiB)
+message           : | type u8 | term u64 | from i32 | to i32 | body |
+RequestVote       : | lastIndex u64 | lastTerm u64 | preVote u8 |                   type 1
+RequestVoteResp   : | granted u8 | preVote u8 |                                     type 2
+AppendEntries     : | prevIndex u64 | prevTerm u64 | commit u64 | readCtx u64 |      type 3
+                    | count u32 | (term u64 | len varint | command) × count |
+AppendEntriesResp : | success u8 | matchIndex u64 | rejectedIndex u64 |            type 4
+                    | conflictIndex u64 | conflictTerm u64 | readCtx u64 |
+```
+
+- **Entries carry no index:** they run from `prevIndex + 1`, so the receiver numbers them, and an index can't disagree with its position.
+- **Strict decoding.** Booleans must be 0 or 1. Terms and indexes must not be negative. Counts and lengths are checked against the bytes that are there before anything is allocated, and no bytes may follow the message.
+- **A bad frame closes its connection.** The sender reconnects and Raft resends what still matters. A message addressed to another node, or sent by a node outside the cluster, is dropped.
+- **No checksum or authentication:** TCP's checksum is all there is, so the Raft port belongs on a trusted network.

@@ -23,8 +23,10 @@ import java.util.concurrent.ExecutionException;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
+@Timeout(120)
 class RaftServerTest {
 
     private static final Options KV_OPTIONS = Options.forTesting().toBuilder().syncPolicy(SyncPolicy.NONE).build();
@@ -129,6 +131,24 @@ class RaftServerTest {
         }
         assertThat(second.applied.subList(0, 11)).as("the same entries, in order").isEqualTo(first.applied);
         assertThat(second.applied.get(11).isNoop()).isTrue();
+    }
+
+    @Test
+    void theLargestCommandFitsInTheLogAndOneByteMoreIsRefused() throws Exception {
+        Path raftDir = dir.resolve("big").resolve("raft");
+        ListStateMachine sm = new ListStateMachine(0);
+        try (FileRaftStorage storage = FileRaftStorage.open(NioEnv.INSTANCE, raftDir);
+             RaftServer server = new RaftServer(RaftCore.Config.of(1, List.of(1)), storage, sm,
+                     network.transport(1), RaftServer.DEFAULT_TICK)) {
+            server.start();
+            assertThatThrownBy(() -> server.propose(new byte[RaftServer.MAX_COMMAND_BYTES + 1]))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("the limit is");
+            proposeWhenLeader(server, new byte[RaftServer.MAX_COMMAND_BYTES]).get(30, SECONDS);
+            assertThat(server.status().running()).isTrue();
+        }
+        try (FileRaftStorage storage = FileRaftStorage.open(NioEnv.INSTANCE, raftDir)) {
+            assertThat(storage.entries().getLast().command()).hasSize(RaftServer.MAX_COMMAND_BYTES);
+        }
     }
 
     @Test
