@@ -50,6 +50,11 @@ public final class RespWriter {
         append(NULL_BULK, 0, NULL_BULK.length);
     }
 
+    /** Appends a reply that is already RESP-encoded, such as one a cluster node made when applying a command. */
+    public void raw(byte[] encoded) {
+        append(encoded, 0, encoded.length);
+    }
+
     /** {@code *n}: the start of an array; the caller then writes its {@code n} elements. */
     public void arrayHeader(int n) {
         header('*', n);

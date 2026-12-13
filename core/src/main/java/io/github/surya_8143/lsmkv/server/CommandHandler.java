@@ -5,10 +5,8 @@ import io.github.surya_8143.lsmkv.KvIterator;
 import io.github.surya_8143.lsmkv.KvStore;
 import io.github.surya_8143.lsmkv.LsmStore;
 import io.github.surya_8143.lsmkv.Stats;
-import io.github.surya_8143.lsmkv.WriteBatch;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -130,11 +128,9 @@ public final class CommandHandler {
         try {
             return switch (name) {
                 case "GET" -> get(args, out);
-                case "SET" -> set(args, out);
-                case "DEL" -> del(args, out);
+                case "SET", "DEL", "MSET" -> write(args, out);
                 case "EXISTS" -> exists(args, out);
                 case "MGET" -> mget(args, out);
-                case "MSET" -> mset(args, out);
                 case "RANGE" -> range(args, out);
                 case "PING" -> ping(args, out);
                 case "ECHO" -> echo(args, out);
@@ -177,44 +173,20 @@ public final class CommandHandler {
         return Outcome.READ;
     }
 
-    private Outcome set(byte[][] args, RespWriter out) throws IOException, CommandError {
-        arity(args, 3, Integer.MAX_VALUE);
-        boolean nx = false;
-        boolean xx = false;
-        for (int i = 3; i < args.length; i++) {
-            switch (upper(args[i])) {
-                case "NX" -> nx = true;
-                case "XX" -> xx = true;
-                case "EX", "PX", "EXAT", "PXAT", "KEEPTTL" -> throw new CommandError("ERR TTL not supported");
-                default -> throw syntaxError();
-            }
+    /** SET, DEL and MSET, through {@link WriteCommands}, which cluster mode shares. */
+    private Outcome write(byte[][] args, RespWriter out) throws IOException, CommandError {
+        String error = WriteCommands.check(args, false);
+        if (error != null) {
+            throw new CommandError(error);
         }
-        if (nx && xx) {
-            throw syntaxError();
-        }
-        if ((nx || xx) && (store.get(args[1]) != null) == nx) {
-            out.nullBulk();
+        WriteCommands.Effect effect = WriteCommands.run(store, args);
+        if (effect.batch().isEmpty()) {
+            out.raw(effect.reply());
             return Outcome.READ;
         }
-        store.put(args[1], args[2]);
-        out.simpleString("OK");
+        store.write(effect.batch());
+        out.raw(effect.reply());
         return Outcome.WROTE;
-    }
-
-    private Outcome del(byte[][] args, RespWriter out) throws IOException, CommandError {
-        arity(args, 2, Integer.MAX_VALUE);
-        Set<ByteBuffer> seen = new HashSet<>();
-        WriteBatch batch = new WriteBatch();
-        for (int i = 1; i < args.length; i++) {
-            if (seen.add(ByteBuffer.wrap(args[i])) && store.get(args[i]) != null) {
-                batch.delete(args[i]);
-            }
-        }
-        if (!batch.isEmpty()) {
-            store.write(batch);
-        }
-        out.integer(batch.count());
-        return batch.isEmpty() ? Outcome.READ : Outcome.WROTE;
     }
 
     private Outcome exists(byte[][] args, RespWriter out) throws IOException, CommandError {
@@ -249,19 +221,6 @@ public final class CommandHandler {
             }
         }
         return Outcome.READ;
-    }
-
-    private Outcome mset(byte[][] args, RespWriter out) throws IOException, CommandError {
-        if (args.length < 3 || args.length % 2 == 0) {
-            throw wrongArity(args);
-        }
-        WriteBatch batch = new WriteBatch();
-        for (int i = 1; i < args.length; i += 2) {
-            batch.put(args[i], args[i + 1]);
-        }
-        store.write(batch);
-        out.simpleString("OK");
-        return Outcome.WROTE;
     }
 
     private Outcome range(byte[][] args, RespWriter out) throws IOException, CommandError {
