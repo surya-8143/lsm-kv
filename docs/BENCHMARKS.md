@@ -8,10 +8,13 @@ Every number here comes from a run on the machine below, with the exact command 
 |---|---|
 | CPU | Intel Core i5-1235U: 2 performance cores (4 threads) + 8 efficiency cores, 12 MB L3 |
 | RAM | 16 GB |
+| Disk | SK hynix BC711, 512 GB NVMe SSD |
 | OS | Windows 11 Home, NTFS |
 | JDK | Eclipse Temurin 25.0.5.1+2 LTS |
 | Harness | JMH 1.37 |
 | Power | On AC; Windows "Balanced" power plan |
+
+**Power mode.** Windows 11 puts a power *mode* (Best power efficiency, Balanced, Best performance) on top of the power plan, and it caps CPU frequency. It wasn't recorded before 2026-12-13. On that day it was "Best power efficiency" on AC, and the earlier phases probably ran in that mode too, so their absolute numbers are likely low. Comparisons inside one section were run back to back and stay valid. From Phase 6 on, `scripts/bench-all.ps1` reads the mode from the registry, writes it next to the results, and refuses to produce headline numbers unless it is "Best performance".
 
 **Pinning to performance cores.** On this hybrid CPU, a JMH fork scheduled on an efficiency core runs much slower than one on a performance core. In the first run, forks of the same benchmark differed by up to 40%. Benchmarks are therefore pinned to logical CPUs 0-3, the performance cores (Windows reports efficiency class 1 for them). Forked JVMs inherit the affinity:
 

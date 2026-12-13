@@ -4,8 +4,9 @@
 Inputs:
   --results DIR   a bench-results/v1.0-* directory from scripts/bench-all.ps1, holding
                   throughput.csv, sync.csv, bloom.csv and compaction.csv (any may be missing)
-  --redis DIR     a bench-results/redis-* directory from scripts/bench-redis.sh; repeat the flag for
-                  repeated runs, whose results are combined by median
+  --redis DIR     a bench-results/redis-* directory from scripts/bench-redis.sh; repeat the flag (or
+                  let the shell expand a glob). Runs with the same settings are combined by median;
+                  each distinct setting gets its own chart, redis-<fsync>-P<pipeline>.png
 
 Every configuration ran several times; each chart and table shows the median of those runs. Each chart
 is drawn twice, for light and dark page themes (NAME.png and NAME-dark.png), so the README can pick one
@@ -363,31 +364,55 @@ def chart_amplification(throughput, compaction, out, mode):
     return save(fig, out, "amplification", mode)
 
 
-def load_redis(dirs: list[Path]) -> tuple[pd.DataFrame, str] | None:
-    frames = []
-    settings = ""
+def load_redis(dirs: list[Path]) -> list[tuple[dict, pd.DataFrame]]:
+    """Groups the redis-benchmark result directories by their settings (env.txt) and takes the median
+    of each group's runs. Returns (settings, medians) pairs, one per distinct configuration."""
+    groups: dict[str, tuple[dict, list[pd.DataFrame]]] = {}
     for d in dirs:
+        settings = {}
+        env = d / "env.txt"
+        if env.exists():
+            for line in env.read_text(encoding="utf-8").splitlines():
+                if line.startswith("settings:"):
+                    settings = dict(kv.split("=", 1) for kv in line.split(":", 1)[1].split())
+        frames = []
         for name in ("redis", "lsmkv"):
             f = d / f"{name}.csv"
             if f.exists():
                 t = pd.read_csv(f)
                 t["server"] = name
+                t["run"] = str(d)
                 frames.append(t)
-        env = d / "env.txt"
-        if env.exists():
-            for line in env.read_text(encoding="utf-8").splitlines():
-                if line.startswith("settings:"):
-                    settings = line.split(":", 1)[1].strip()
-    if not frames:
-        return None
-    df = pd.concat(frames)
-    df["test"] = df["test"].str.split().str[0]
-    med = df.groupby(["server", "test"]).median(numeric_only=True).reset_index()
-    med["runs"] = df.groupby(["server", "test"]).size().values
-    return med, settings
+        if frames:
+            key = " ".join(f"{k}={v}" for k, v in sorted(settings.items()))
+            groups.setdefault(key, (settings, []))[1].extend(frames)
+    result = []
+    for settings, frames in groups.values():
+        df = pd.concat(frames)
+        df["test"] = df["test"].str.split().str[0]
+        grouped = df.groupby(["server", "test"])
+        med = grouped.median(numeric_only=True).reset_index()
+        med["runs"] = grouped["run"].nunique().values
+        result.append((settings, med))
+    return result
 
 
-def chart_redis(med: pd.DataFrame, settings: str, out, mode):
+def count(v: str | None) -> str:
+    return f"{int(v):,}" if v and v.isdigit() else (v or "?")
+
+
+def redis_name(settings: dict) -> str:
+    return f"redis-{settings.get('FSYNC', 'x')}-P{settings.get('PIPELINE', 'x')}"
+
+
+FSYNC_NOTE = {
+    "always": "both fsync their log before replying (Redis appendfsync always, LSM-KV --fsync always)",
+    "everysec": "both fsync their log once a second (Redis appendfsync everysec, LSM-KV --fsync everysec)",
+    "no": "neither calls fsync (Redis appendfsync no, LSM-KV --fsync no)",
+}
+
+
+def chart_redis(settings: dict, med: pd.DataFrame, out, mode):
     theme = THEMES[mode]
     style(theme)
     fig, axes = plt.subplots(1, 2, figsize=(11, 2.6), squeeze=False)
@@ -408,11 +433,15 @@ def chart_redis(med: pd.DataFrame, settings: str, out, mode):
             ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
         ax.set_title(title, pad=6)
     runs = int(med["runs"].min())
-    top = header(fig, "redis-benchmark against Redis and LSM-KV",
-                 f"{settings}; median of {runs} run{'s' if runs > 1 else ''}. Both log every write (AOF / WAL).",
+    fsync = settings.get("FSYNC", "?")
+    pipeline = settings.get("PIPELINE", "?")
+    top = header(fig, f"redis-benchmark against Redis and LSM-KV: fsync {fsync}, pipeline {pipeline}",
+                 f"{settings.get('CLIENTS', '?')} clients, {count(settings.get('REQUESTS'))} requests, "
+                 f"{count(settings.get('KEYSPACE'))} random keys, {settings.get('VALUE_SIZE', '?')}-byte values; "
+                 f"{FSYNC_NOTE.get(fsync, fsync)}. Median of {runs} run{'s' if runs > 1 else ''}.",
                  theme, legend=False)
     fig.tight_layout(rect=(0, 0, 1, top), w_pad=2.5)
-    return save(fig, out, "redis", mode)
+    return save(fig, out, redis_name(settings), mode)
 
 
 def table(df: pd.DataFrame, index, columns, values, fmt) -> str:
@@ -468,9 +497,9 @@ def tables(throughput, sync, bloom, compaction, redis) -> str:
         parts.append(f"#### Bloom filter ({config_note(bloom)}, 1 thread)\n\n"
                      + table(bloom, ["store", "workload"], "bloom_bits", ["ops_per_sec", "block_reads_per_op"],
                              lambda v: f"{v:.3f}" if v < 100 else comma(v)))
-    if redis is not None:
-        med, settings = redis
-        parts.append(f"#### redis-benchmark ({settings})\n\n"
+    for settings, med in redis or []:
+        title = ", ".join(f"{k.lower()} {v}" for k, v in settings.items())
+        parts.append(f"#### redis-benchmark: {title} (median of {int(med['runs'].min())})\n\n"
                      + table(med, "test", "server", ["rps", "p50_latency_ms", "p99_latency_ms"],
                              lambda v: f"{v:.3f}" if v < 100 else comma(v)))
     return "\n\n".join(parts) + "\n"
@@ -489,7 +518,7 @@ def main(argv: list[str]) -> int:
     sync = load(args.results, "sync")
     bloom = load(args.results, "bloom")
     compaction = load(args.results, "compaction")
-    redis = load_redis(args.redis) if args.redis else None
+    redis = load_redis(args.redis)
 
     written = []
     for mode in THEMES:
@@ -502,8 +531,8 @@ def main(argv: list[str]) -> int:
             written.append(chart_sync(sync, args.out, mode))
         if bloom is not None:
             written.append(chart_bloom(bloom, args.out, mode))
-        if redis is not None:
-            written.append(chart_redis(*redis, args.out, mode))
+        for settings, med in redis:
+            written.append(chart_redis(settings, med, args.out, mode))
     for p in written:
         print(p)
     if args.tables:
