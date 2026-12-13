@@ -133,6 +133,16 @@ One framed record (see above) holding the whole state:
 - **Replacement sequence:** write `MANIFEST.tmp` → fsync → atomic rename over `MANIFEST` → fsync the directory (Linux). A crash before the rename leaves the old MANIFEST in effect; recovery deletes the stray temp file.
 - Unlike LevelDB, which appends each edit to a manifest log, the whole snapshot is rewritten. That is simpler, and cheap while the manifest is a few KB.
 
+## Bitcask baseline (`bitcask.data`, bench module only)
+
+The benchmark baseline [`BitcaskStore`](../bench/src/main/java/io/github/surya_8143/lsmkv/bench/baseline/BitcaskStore.java) is not part of the store. It reuses two formats from above: one file of framed records, each payload one encoded `WriteBatch`.
+- **The index lives only in memory:** key → (offset, length) of its latest value in the file, rebuilt on open by reading the file from the start.
+- **A delete entry** in a batch removes the key from the index.
+- **Recovery:** the first record that is incomplete or fails its checksum ends the log, and the file is truncated there. Unlike the write-ahead log, there is no corruption check after it.
+- **No merge:** overwritten and deleted values stay in the file, so it only grows.
+
+The server (Phase 6) adds no on-disk format. Its wire protocol is RESP2, as specified by Redis.
+
 ## Raft files *(planned, Phase 8)*
 
 `hardstate` (`| term u64 | votedFor i32 | commit u64 |`) and `log` (`| index u64 | term u64 | command |` per entry), both as framed records.

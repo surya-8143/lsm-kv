@@ -266,3 +266,318 @@ Implementation notes (deviations from the plan's sketch, details in `CompactionP
 - Outputs are not split by `targetFileSize`: a run is one table. Splitting a run would only add per-file overhead, because universal compaction never merges part of a run.
 - If no window satisfies the size ratio and level 0 has reached `l0SlowdownTrigger`, the newest `runs - trigger + 2` runs are merged anyway, like RocksDB's fallback that reduces the number of sorted runs. Without it, a long tail of runs where each is much larger than all newer ones combined would stall writers at the stop trigger forever.
 - Tombstones are dropped only when the window includes the oldest run (and, as always, no deeper level could hold the key).
+
+## LSM-KV against RocksDB, Bitcask and an in-memory map (Phase 6.7)
+
+**Stores.** Each is driven through the same `KvStore` interface by `DbBench`:
+
+| Store | What it is | Settings matched to LSM-KV |
+|---|---|---|
+| LSM-KV | this project, leveled compaction | 4 MiB memtable, 10-bit Bloom filters, 64 MiB block cache, 4 KiB blocks, restart interval 16, no compression |
+| RocksDB | rocksdbjni 11.8.1, called through JNI | the same: 4 MiB write buffer, 10-bit Bloom filters, 64 MiB LRU cache, 4 KiB blocks, restart interval 16, no compression, leveled compaction |
+| Bitcask | [`BitcaskStore`](../bench/src/main/java/io/github/surya_8143/lsmkv/bench/baseline/BitcaskStore.java), a minimal version of Riak's design: one append-only file and an in-memory hash index | no merge, so overwrites only grow the file; no ordered scans; no group commit |
+| In-memory map | `ConcurrentSkipListMap`, nothing on disk | the ceiling: what the harness itself can do |
+
+**Method** (`scripts/bench-all.ps1`, raw output in `bench-results/v1.0-20261213-125730/`):
+- **Data:** 1,000,000 keys of 16 bytes with 100-byte random values (116 MB of live data), in a fresh directory for every run.
+- **Fills** (`fillseq`, `fillrandom`) time 1M puts after a warm-up in a throwaway store.
+- **Every other workload** first fills 1M keys (untimed, no fsync), reopens the store so the memtable is flushed and the caches are cold, and waits for compactions to finish. Then it warms up with 50k operations and times 500k:
+  - `readrandom`: gets of present keys;
+  - `readmissing`: gets of absent keys inside the key range;
+  - `readhot`: 90% of gets on 1% of the keys;
+  - `scan100`: 100-entry range scans;
+  - `overwrite`, `mixed90`, `mixed50`: puts of present keys, with 0%, 90% and 50% gets mixed in.
+- **Threads** 1, 4 and 8 share one store; operations are split evenly between them.
+- **Sync policy:** `none` everywhere except the sync section. There, `overwrite` times 50,000 writes after the 1M fill under `none`, `periodic` (1 s) and `every`, since an fsync per write makes 500k writes take minutes.
+- **Repetitions:** each configuration ran 3 times, with the repetitions interleaved (all of rep 1, then all of rep 2, ...) so slow drift on the laptop spreads over every configuration. Tables and charts show the **median**.
+- **Latency:** per-operation HdrHistogram, merged across threads. DbBench is closed-loop (each thread waits for its previous operation), so during a stall the requests that would have queued are never sent, and tail latencies are optimistic (coordinated omission).
+- **Write amplification** is counted over the timed phase from each store's own counters: log + flush + compaction bytes over user bytes. **Disk amplification** is every byte in the store's directory after background work settles, over the logical live size.
+- **Machine:** the laptop above, on AC in "Best performance" mode, JVM `-Xms2g -Xmx2g`, threads not pinned (8 threads need more than the 4 performance-core threads), Windows Defender real-time protection on. The code was at commit 77d84ea; only documentation was uncommitted.
+
+**Caveats.**
+- **The data fits in RAM.** 116 MB of data sits in the OS page cache after the fill, so block-cache misses are memory copies, not SSD reads. These numbers measure the software path, not the disk.
+- **RocksDB pays for JNI.** Every call crosses from Java to C++ and copies its key and value, a fixed cost that is large next to a 100-byte operation. Native RocksDB would be faster than shown here.
+- **Bitcask and the map have no compaction debt.** Their write throughput doesn't include any deferred work.
+
+### Results
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/throughput-dark.png">
+  <img alt="Operations per second for nine workloads on one thread: LSM-KV, RocksDB, Bitcask and an in-memory map" src="img/throughput.png">
+</picture>
+
+**Read this first: the noise.** Across all configurations, the spread between the slowest and fastest of the three runs was a median of **23%** of the median, and many configurations had one run at about half speed. The median of three discards that one run. Differences smaller than about 25% are reported here as ties.
+
+**LSM-KV against RocksDB, one thread:**
+
+| | LSM-KV | RocksDB | Ratio | |
+|---|---|---|---|---|
+| `fillrandom` | 147,204 | 192,430 | 0.77 | RocksDB faster |
+| `overwrite` | 125,883 | 158,276 | 0.80 | RocksDB faster |
+| `fillseq` | 230,298 | 244,241 | 0.94 | tie |
+| `mixed50` | 127,852 | 137,284 | 0.93 | tie |
+| `mixed90` | 223,237 | 153,898 | 1.45 | LSM-KV faster |
+| `readrandom` | 319,378 | 188,979 | 1.69 | LSM-KV faster |
+| `readmissing` | 2,131,850 | 1,268,644 | 1.68 | LSM-KV faster |
+| `readhot` | 845,191 | 417,873 | 2.02 | LSM-KV faster |
+| `scan100` | 43,292 | 18,829 | 2.30 | LSM-KV faster |
+
+- **Reads favour LSM-KV, but JNI explains at least part of that.** Every RocksDB call crosses from Java into C++ and copies its key and its result. That is a fixed cost per call, large next to a lookup served from cache, and largest for `scan100`, which crosses for every entry. These numbers show LSM-KV is competitive with RocksDB *as a Java library*. They don't show its read path beats RocksDB's C++ one.
+- **Writes favour RocksDB** by 20–23% on random fills and overwrites, with similar write amplification (6.03 vs 5.67 on `fillrandom`), so the difference is CPU per write, not I/O.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/scaling-dark.png">
+  <img alt="Operations per second at 1, 4 and 8 threads for fillrandom, readrandom and mixed90" src="img/scaling.png">
+</picture>
+
+**Threads.**
+- **LSM-KV's reads scale; its writes don't.**
+  - Reads: `readrandom` 319k → 819k → 1.15M from 1 to 4 to 8 threads (3.6×). Memtable reads take no lock, and each read pins a version with one short critical section.
+  - Writes *fall*: `fillrandom` 147k → 111k → 102k. Only one thread writes at a time: the group-commit leader appends to the log and inserts into the skip list for everyone, a design the lock-free reads depend on. With 4–8 threads, the hand-off between writers costs more than the shared log write saves when nothing is fsynced.
+  - RocksDB, which can insert into its memtable from several threads at once, goes from 192k to 256k.
+- **RocksDB's reads barely scale in this harness** (189k → 227k), which is suspicious. A standalone test with the same settings and 1M distinct keys scaled 5.5× (60k → 331k), with or without RocksDB's statistics. The cause isn't found, so **the multi-threaded read comparison with RocksDB is not reliable**; the one-thread table above is the fair one.
+- **Bitcask's reads get slower with threads** (227k → 102k). On Windows the JDK serializes positional reads on a `FileChannel`: `FileDispatcherImpl.needsPositionLock()` is `true` there, so `read(buffer, position)` runs inside `synchronized (positionLock)`. Bitcask reads every value from one file through one channel. LSM-KV has one channel per table and serves most reads from its block cache, so it is affected less, but concurrent misses on one table still queue. Opening several channels per table would remove that on Windows.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/sync-dark.png">
+  <img alt="Overwrites per second under sync none, periodic and every at 1, 4 and 8 threads" src="img/sync.png">
+</picture>
+
+**Durable writes.**
+- **With `sync=every`, LSM-KV and RocksDB are level:** 1,394 and 1,714 writes/s on one thread, rising to 11,172 and 10,771 at 8 threads. Both share each fsync among the threads waiting for it, about 4.5 writes per fsync at 8 threads.
+- **Bitcask fsyncs each write on its own**, so it stays near 1,000–2,500 writes/s.
+- **One fsync on this NVMe drive under NTFS takes about 0.6–0.7 ms** (1 / 1,394 per second).
+- **`periodic` costs nothing measurable** against `none`, since it fsyncs once a second in the background.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/bloom-dark.png">
+  <img alt="Gets per second with and without Bloom filters, and block reads per absent-key get" src="img/bloom.png">
+</picture>
+
+**Bloom filters.**
+- **Absent keys get 8.1× faster:** 263k → 2.13M/s for LSM-KV, 5.4× for RocksDB (187k → 1.0M).
+- **Block reads per absent-key get drop from 0.419 to 0.007, 98.3% fewer.** Without a filter, a miss must search one table per level; with one, it almost never reads a data block.
+- **For present keys there is no measurable gain** (283k vs 232k, within the noise; block reads 0.391 vs 0.388). The key is found in the first table that holds it, so filters only skip the levels above it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/amplification-dark.png">
+  <img alt="Write amplification for fillrandom and overwrite, and space amplification after overwrite" src="img/amplification.png">
+</picture>
+
+**Amplification: Bitcask against the LSM-trees.**
+- **Bitcask writes each byte once** (1.13, the 13% being record framing). It is the fastest single-threaded writer here (269k `fillrandom`), and it never rewrites data. In exchange:
+  - its file only grows: 1.75× the live data after 500k overwrites;
+  - every key must fit in memory;
+  - it has no key order, so no scans.
+- **The LSM-trees rewrite data during compaction to keep space near 1.1× and keys sorted:** write amplification 5.7–8.6.
+- **Universal compaction cuts LSM-KV's write amplification by 24–25%** (`fillrandom` 6.03 → 4.58, `overwrite` 6.88 → 5.15) for slightly more space (1.08 → 1.16), as measured in Phase 5.6.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/latency-dark.png">
+  <img alt="p50, p99 and p99.9 latency per operation on one thread" src="img/latency.png">
+</picture>
+
+**Latency, one thread.**
+- **LSM-KV's p99 is under 10 µs** for gets and puts: `readrandom` 8.8 µs, `fillrandom` 8.1 µs, `overwrite` 8.9 µs.
+- **p99.9 is 34–72 µs.**
+- **RocksDB's tails are about 1.5–2.2× higher through JNI.** The closed-loop caveat in the method applies.
+
+#### Raw tables (medians of 3)
+
+##### Operations per second, 1 thread (1M keys, 100-byte values, median of 3 runs)
+
+| workload | LSM-KV | RocksDB | Bitcask | In-memory map |
+|---|---|---|---|---|
+| fillseq | 230,298 | 244,241 | 314,230 | 1,508,440 |
+| fillrandom | 147,204 | 192,430 | 268,767 | 539,723 |
+| overwrite | 125,883 | 158,276 | 273,339 | 408,885 |
+| readrandom | 319,378 | 188,979 | 226,685 | 523,533 |
+| readmissing | 2,131,850 | 1,268,644 | 1,862,441 | 429,109 |
+| readhot | 845,191 | 417,873 | 201,907 | 1,200,158 |
+| scan100 | 43,292 | 18,829 |  | 169,344 |
+| mixed90 | 223,237 | 153,898 | 204,456 | 463,671 |
+| mixed50 | 127,852 | 137,284 | 216,370 | 465,109 |
+
+##### Operations per second, 4 threads (1M keys, 100-byte values, median of 3 runs)
+
+| workload | LSM-KV | RocksDB | Bitcask | In-memory map |
+|---|---|---|---|---|
+| fillseq | 170,710 | 248,215 | 167,359 | 2,582,665 |
+| fillrandom | 110,658 | 201,775 | 184,732 | 1,496,184 |
+| overwrite | 107,975 | 182,488 | 156,137 | 1,053,661 |
+| readrandom | 818,542 | 217,142 | 124,125 | 1,369,771 |
+| readmissing | 4,684,881 | 2,262,982 | 2,571,798 | 1,223,131 |
+| readhot | 2,059,787 | 749,733 | 113,921 | 2,797,942 |
+| scan100 | 88,937 | 34,535 |  | 307,954 |
+| mixed90 | 522,384 | 192,202 | 97,289 | 1,284,980 |
+| mixed50 | 166,923 | 153,124 | 101,186 | 1,186,414 |
+
+##### Operations per second, 8 threads (1M keys, 100-byte values, median of 3 runs)
+
+| workload | LSM-KV | RocksDB | Bitcask | In-memory map |
+|---|---|---|---|---|
+| fillseq | 157,858 | 290,683 | 156,250 | 2,634,446 |
+| fillrandom | 102,208 | 256,192 | 166,547 | 1,869,101 |
+| overwrite | 95,906 | 245,126 | 155,972 | 1,837,106 |
+| readrandom | 1,147,722 | 226,728 | 102,021 | 2,588,919 |
+| readmissing | 4,350,690 | 3,733,924 | 10,480,335 | 2,198,193 |
+| readhot | 3,015,572 | 993,118 | 104,852 | 5,038,982 |
+| scan100 | 120,724 | 44,466 |  | 384,636 |
+| mixed90 | 641,557 | 192,126 | 95,829 | 2,009,090 |
+| mixed50 | 143,270 | 147,882 | 96,484 | 1,822,138 |
+
+##### p50 latency in µs, 1 thread
+
+| workload | LSM-KV | RocksDB | Bitcask | In-memory map |
+|---|---|---|---|---|
+| fillseq | 2.4 | 3.8 | 2.8 | 0.5 |
+| fillrandom | 2.8 | 4.6 | 2.9 | 1.6 |
+| overwrite | 3.1 | 5.3 | 3.1 | 2.1 |
+| readrandom | 1.8 | 2.9 | 3.4 | 1.7 |
+| readmissing | 0.4 | 0.6 | 0.3 | 1.9 |
+| readhot | 0.8 | 1.8 | 3.6 | 0.6 |
+| scan100 | 20.4 | 50.6 |  | 5.2 |
+| mixed90 | 3.3 | 4.8 | 3.7 | 1.8 |
+| mixed50 | 4.3 | 5.5 | 3.6 | 1.9 |
+
+##### p99 latency in µs, 1 thread
+
+| workload | LSM-KV | RocksDB | Bitcask | In-memory map |
+|---|---|---|---|---|
+| fillseq | 7.3 | 9.7 | 8.5 | 1.3 |
+| fillrandom | 8.1 | 12.3 | 9.8 | 4.9 |
+| overwrite | 8.9 | 19.2 | 8.7 | 5.9 |
+| readrandom | 8.8 | 18.5 | 13.5 | 3.9 |
+| readmissing | 1.9 | 2.5 | 0.8 | 5.7 |
+| readhot | 6.2 | 10.5 | 15.8 | 3.2 |
+| scan100 | 62.9 | 131.3 |  | 12.7 |
+| mixed90 | 11.5 | 21.8 | 15.0 | 4.9 |
+| mixed50 | 20.0 | 26.4 | 13.9 | 4.9 |
+
+##### p99.9 latency in µs, 1 thread
+
+| workload | LSM-KV | RocksDB | Bitcask | In-memory map |
+|---|---|---|---|---|
+| fillseq | 55.0 | 73.4 | 48.4 | 3.2 |
+| fillrandom | 62.0 | 100.5 | 75.3 | 15.2 |
+| overwrite | 72.4 | 119.4 | 48.4 | 17.0 |
+| readrandom | 34.3 | 76.7 | 47.9 | 14.3 |
+| readmissing | 8.5 | 14.0 | 2.1 | 23.3 |
+| readhot | 14.0 | 56.9 | 81.5 | 6.3 |
+| scan100 | 172.4 | 267.8 |  | 93.4 |
+| mixed90 | 60.2 | 115.5 | 47.9 | 16.3 |
+| mixed50 | 92.5 | 135.8 | 58.3 | 15.7 |
+
+##### Write amplification, 1 thread
+
+| workload | LSM-KV | RocksDB | Bitcask | In-memory map |
+|---|---|---|---|---|
+| fillseq | 2.91 | 1.86 | 1.13 | 0.00 |
+| fillrandom | 6.03 | 5.67 | 1.13 | 0.00 |
+| overwrite | 6.88 | 8.56 | 1.13 | 0.00 |
+| mixed50 | 6.22 | 9.00 | 1.13 | 0.00 |
+
+##### Write amplification without the log, 1 thread
+
+| workload | LSM-KV | RocksDB | Bitcask | In-memory map |
+|---|---|---|---|---|
+| fillseq | 1.78 | 0.86 | 1.13 | 0.00 |
+| fillrandom | 4.90 | 4.67 | 1.13 | 0.00 |
+| overwrite | 5.75 | 7.56 | 1.13 | 0.00 |
+| mixed50 | 5.10 | 8.00 | 1.13 | 0.00 |
+
+##### Disk bytes / live bytes, 1 thread
+
+| workload | LSM-KV | RocksDB | Bitcask | In-memory map |
+|---|---|---|---|---|
+| fillseq | 0.94 | 1.00 | 1.13 | 0.00 |
+| fillrandom | 1.04 | 1.10 | 1.13 | 0.00 |
+| overwrite | 1.08 | 1.09 | 1.75 | 0.00 |
+| mixed50 | 1.02 | 1.05 | 1.44 | 0.00 |
+
+##### LSM-KV with universal compaction, 1 thread
+
+| workload | disk_amp universal | ops_per_sec universal | write_amp universal |
+|---|---|---|---|
+| fillrandom | 1.04 | 218,247 | 4.58 |
+| overwrite | 1.16 | 197,156 | 5.15 |
+
+##### Overwrites per second by sync policy (1M keys, 100-byte values, median of 3 runs)
+
+| store / sync | 1 | 4 | 8 |
+|---|---|---|---|
+| lsm / none | 241,842 | 136,867 | 158,473 |
+| lsm / periodic | 259,202 | 133,294 | 161,229 |
+| lsm / every | 1,394 | 5,822 | 11,172 |
+| rocks / none | 204,271 | 155,170 | 225,499 |
+| rocks / periodic | 201,767 | 229,985 | 291,763 |
+| rocks / every | 1,714 | 6,114 | 10,771 |
+| bitcask / none | 307,622 | 196,867 | 173,581 |
+| bitcask / periodic | 322,582 | 173,681 | 191,245 |
+| bitcask / every | 1,595 | 2,492 | 942 |
+
+##### Writes per fsync with sync=every
+
+| store | 1 | 4 | 8 |
+|---|---|---|---|
+| lsm | 1.0 | 2.5 | 4.5 |
+| rocks | 1.0 | 2.5 | 4.3 |
+| bitcask | 1.0 | 1.0 | 1.0 |
+
+##### Bloom filter (1M keys, 100-byte values, median of 3 runs, 1 thread)
+
+| store / workload | block_reads_per_op 0 | block_reads_per_op 10 | ops_per_sec 0 | ops_per_sec 10 |
+|---|---|---|---|---|
+| lsm / readmissing | 0.419 | 0.007 | 262,926 | 2,133,949 |
+| lsm / readrandom | 0.391 | 0.388 | 283,107 | 232,262 |
+| rocks / readmissing |  |  | 187,190 | 1,003,913 |
+| rocks / readrandom |  |  | 199,918 | 198,217 |
+
+## Against Redis through `redis-benchmark` (Phase 6.8)
+
+The same load against real Redis and against the LSM-KV server, both speaking RESP, measured by Redis's own `redis-benchmark` with each persisting writes the same way. `scripts/bench-redis.sh` starts both servers in fresh directories, checks that each port is answered by the process it started, and runs:
+
+```
+redis-benchmark -p <port> -t set,get -n 1000000 -c 50 -P <pipeline> -r 1000000 -d 3 --csv
+```
+
+- **Where:** WSL2 on the machine above: Ubuntu 24.04, kernel 6.6.87.2, 10 vCPUs, 7.8 GiB RAM, ext4 on WSL's virtual disk. The client runs on the same machine and competes with the server for CPU.
+- **Versions:** Redis 7.0.15 (Ubuntu package); LSM-KV at commit 0d96d52, `java -Xmx2g`, default options (4 MiB memtable, 64 MiB block cache).
+- **Durability:**
+  - Redis: `--appendonly yes --appendfsync <mode> --save ""`.
+  - LSM-KV: `--fsync <mode>`.
+
+  `everysec` fsyncs the log once a second. `always` fsyncs it before any reply that depends on it.
+- **Load:**
+  - `SET`: 1M requests over 1M random keys (`key:` plus 12 digits, 16 bytes) with 3-byte values, leaving ~632k distinct keys.
+  - `GET`: 1M requests over the same key range, so ~37% are misses.
+- **Repetitions:** three runs per configuration, medians shown. Redis was always measured first in each run.
+
+| Configuration | Test | Redis req/s | LSM-KV req/s | LSM-KV / Redis | p50 ms, Redis / LSM-KV | p99 ms, Redis / LSM-KV |
+|---|---|---|---|---|---|---|
+| `everysec`, pipeline 16 | SET | 690,131 | 361,664 | 0.52 | 0.935 / 1.647 | 2.895 / 9.103 |
+| | GET | 1,283,697 | 539,374 | 0.42 | 0.519 / 1.167 | 1.287 / 4.559 |
+| `always`, pipeline 16 | SET | 214,179 | 161,603 | **0.75** | 3.519 / 4.423 | 7.367 / 13.031 |
+| | GET | 1,338,688 | 609,384 | 0.46 | 0.503 / 1.079 | 1.207 / 3.447 |
+| `everysec`, no pipelining | SET | 165,755 | 144,509 | 0.87 | 0.143 / 0.199 | 0.575 / 0.951 |
+| | GET | 143,699 | 165,071 | 1.15 | 0.167 / 0.143 | 0.535 / 0.671 |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/redis-everysec-P16-dark.png">
+  <img alt="Requests per second and median latency for SET and GET, Redis against LSM-KV, fsync everysec, pipeline 16" src="img/redis-everysec-P16.png">
+</picture>
+
+The other two configurations: [fsync always](img/redis-always-P16.png), [no pipelining](img/redis-everysec-P1.png). The raw CSVs, both servers' `INFO` output and logs are in `bench-results/redis-*` (git-ignored).
+
+**Interpretation.**
+- **With pipelining and `everysec`, Redis is about 2× faster on SET and 2.4× on GET.** This is the expected gap: a Redis GET is a hash-table lookup in memory, in C.
+  - **An LSM-KV GET** parses into Java objects, then goes through the memtable's skip list. If it misses there, it goes through Bloom filters, the block cache and a table block.
+  - **An LSM-KV SET** appends to the write-ahead log, then inserts into the skip list. Meanwhile the background thread flushed 20 memtables and ran 5 compactions in each run, competing for CPU.
+  - **What LSM-KV buys with that:** the data doesn't have to fit in memory. Redis held all of it in RAM: 67 MB for these 632k keys.
+- **With `fsync always` the gap narrows to 0.75× on SET**, because both servers are then limited by the disk, and both commit the same way:
+  - Each event-loop round writes the log once and fsyncs once, before any reply leaves. Redis does this in `beforeSleep`; for LSM-KV see [DESIGN.md §7](DESIGN.md#7-the-server-resp-on-one-event-loop).
+  - LSM-KV's `INFO` counted 2,359 fsyncs for 1,000,000 SETs, **about 424 writes per fsync**, across 50 clients with 16 commands each in flight.
+- **Without pipelining the two are level** (0.87× SET, 1.15× GET, around 150k req/s each). Each request is then a network round trip, so the time goes to system calls and the client. `redis-benchmark` uses one thread by default, so this configuration likely measures the client as much as either server.
+- **Tail latency.**
+  - With pipelining, LSM-KV's p99 is 1.8–3.5× Redis's. Its worst request in any run took 44 ms. Likely causes, not measured separately: garbage-collection pauses, and flushes and compactions competing for the CPU.
+  - Redis's p99 was at most 8.0 ms in every run, but in 3 of its 18 tests a single request took 2.3–2.9 s. That happened in a SET and in a GET test, with `aof_delayed_fsync:0` and no warning in Redis's log, so it wasn't a slow AOF fsync. The cause wasn't found. `redis-benchmark` measures at the client, so the pause could be in the client or the VM. It moves those runs' throughput (one SET run at 226k instead of ~700k), which is why medians are shown.

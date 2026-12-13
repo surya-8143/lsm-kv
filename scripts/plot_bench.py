@@ -57,7 +57,7 @@ WORKLOADS = {
     "overwrite": "overwrite: puts of existing keys",
     "readrandom": "readrandom: gets of existing keys",
     "readmissing": "readmissing: gets of absent keys",
-    "readhot": "readhot: 90% of gets on 1% of keys",
+    "readhot": "readhot: 90% of gets, 1% of keys",
     "scan100": "scan100: 100-entry range scans",
     "mixed90": "mixed90: 90% gets, 10% puts",
     "mixed50": "mixed50: 50% gets, 50% puts",
@@ -323,7 +323,7 @@ def chart_bloom(df, out, mode):
     if len(lsm_missing):
         ax = axes.flat[len(workloads)]
         hbars(ax, [label("lsm", int(b)) for b in lsm_missing["bloom_bits"]], list(lsm_missing["block_reads_per_op"]),
-              [theme["series"]["lsm"]] * len(lsm_missing), theme, fmt=lambda v: f"{v:.2f}")
+              [theme["series"]["lsm"]] * len(lsm_missing), theme, fmt=lambda v: f"{v:.2f}" if v >= 0.1 else f"{v:.3f}")
         ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
         ax.set_title("LSM-KV: block reads per miss", pad=6)
     top = header(fig, "What the Bloom filter buys",
