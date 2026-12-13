@@ -99,7 +99,10 @@ public final class TcpTransport implements Transport {
         return (InetSocketAddress) listener.getLocalSocketAddress();
     }
 
-    /** Names another node and its Raft address. Only before {@link #start}. */
+    /**
+     * Names another node and its Raft address. Only before {@link #start}. An unresolved address is
+     * looked up each time the transport connects.
+     */
     public synchronized void addPeer(int peerId, InetSocketAddress address) {
         if (started) {
             throw new IllegalStateException("peers are fixed once started");
@@ -297,7 +300,10 @@ public final class TcpTransport implements Transport {
                 throw new SocketException("transport closed");
             }
             s.setTcpNoDelay(true);
-            s.connect(address, CONNECT_TIMEOUT_MILLIS);
+            // An unresolved address is looked up on every attempt, so a peer whose address changes is found.
+            InetSocketAddress target = address.isUnresolved()
+                    ? new InetSocketAddress(address.getHostString(), address.getPort()) : address;
+            s.connect(target, CONNECT_TIMEOUT_MILLIS);
             out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), BUFFER_BYTES));
             lastProgress = System.nanoTime();
         }

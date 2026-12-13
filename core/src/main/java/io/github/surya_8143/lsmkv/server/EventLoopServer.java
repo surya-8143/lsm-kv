@@ -15,6 +15,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -40,6 +41,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>Commands run on the loop thread, so a slow store call (a stalled write, a cold read) delays
  * every client: the price of the single-threaded design, which in exchange needs no locking and makes
  * each command atomic with respect to the others. See {@link Connection} for backpressure.
+ *
+ * <p><strong>In cluster mode</strong> ({@link #bindCluster}) writes go through a {@link Cluster}, which
+ * applies them to the store on its own thread, and reads wait for its read barrier. Their replies
+ * complete on other threads, which post them back with {@link #runOnLoop}; a round runs the posted
+ * tasks after the ready sockets. The store then belongs to the cluster node, which closes it.
  */
 public final class EventLoopServer implements AutoCloseable {
 
@@ -57,6 +63,9 @@ public final class EventLoopServer implements AutoCloseable {
     private final int maxBulkBytes;
     private final Thread loop;
     private final AtomicBoolean running = new AtomicBoolean(true);
+    private final Cluster cluster;
+    private final boolean ownsStore;
+    private final ConcurrentLinkedQueue<Runnable> tasks = new ConcurrentLinkedQueue<>();
 
     // Loop-thread state.
     private final Set<Connection> dirty = new LinkedHashSet<>();
@@ -64,9 +73,11 @@ public final class EventLoopServer implements AutoCloseable {
     private boolean wroteThisRound;
     private volatile Throwable failure;
 
-    private EventLoopServer(KvStore store, ServerConfig config) throws IOException {
+    private EventLoopServer(KvStore store, ServerConfig config, Cluster cluster) throws IOException {
         this.store = store;
         this.config = config;
+        this.cluster = cluster;
+        this.ownsStore = cluster == null;
         Options options = config.storeOptions();
         this.maxBulkBytes = Math.max(options.maxKeySize(), options.maxValueSize()) + 1024;
         Selector sel = Selector.open();
@@ -86,7 +97,7 @@ public final class EventLoopServer implements AutoCloseable {
         this.selector = sel;
         this.listener = ch;
         this.port = ((InetSocketAddress) ch.getLocalAddress()).getPort();
-        this.handler = new CommandHandler(store, stats, config.fsync(), port, config.outputHardLimit());
+        this.handler = new CommandHandler(store, stats, config.fsync(), port, config.outputHardLimit(), cluster);
         this.loop = new Thread(this::run, "lsmkv-server");
     }
 
@@ -117,11 +128,45 @@ public final class EventLoopServer implements AutoCloseable {
      * @throws IOException if the address can't be bound; the store is then still the caller's
      */
     public static EventLoopServer start(KvStore store, ServerConfig config) throws IOException {
-        EventLoopServer server = new EventLoopServer(Objects.requireNonNull(store, "store"), config);
-        server.loop.start();
-        LOG.log(System.Logger.Level.INFO, "Serving {0} on {1}:{2,number,#} (fsync {3})",
-                config.dir(), config.bind(), server.port, config.fsync());
+        EventLoopServer server = new EventLoopServer(Objects.requireNonNull(store, "store"), config, null);
+        server.serve();
         return server;
+    }
+
+    /**
+     * Binds the address for a cluster node without serving yet, so the node can learn its port first;
+     * {@link #serve()} starts. Writes go through {@code cluster}; the store stays the caller's.
+     */
+    public static EventLoopServer bindCluster(KvStore store, ServerConfig config, Cluster cluster) throws IOException {
+        return new EventLoopServer(Objects.requireNonNull(store, "store"), config,
+                Objects.requireNonNull(cluster, "cluster"));
+    }
+
+    /** Starts serving (once). */
+    public void serve() {
+        loop.start();
+        LOG.log(System.Logger.Level.INFO, "Serving {0} on {1}:{2,number,#} ({3})",
+                config.dir(), config.bind(), port, cluster == null ? "fsync " + config.fsync() : "cluster mode");
+    }
+
+    /**
+     * Runs {@code task} on the loop thread soon, from any thread: how replies completed elsewhere get
+     * back to their connections.
+     */
+    void runOnLoop(Runnable task) {
+        tasks.add(task);
+        try {
+            selector.wakeup();
+        } catch (RuntimeException closing) {
+            // The server is stopping; the task won't run.
+        }
+    }
+
+    /** After a posted reply completed: lets the connection send what is ready and run more commands. */
+    void resume(Connection c) {
+        if (!c.isClosed()) {
+            ran(c, c.runQueued());
+        }
     }
 
     /** The port actually bound (useful with port 0). */
@@ -144,14 +189,15 @@ public final class EventLoopServer implements AutoCloseable {
         return failure;
     }
 
-    /** Blocks until the loop has stopped and the store is closed. */
+    /** Blocks until the loop has stopped and (unless a cluster node owns it) the store is closed. */
     public void awaitTermination() throws InterruptedException {
         loop.join();
     }
 
     /**
      * Stops serving: wakes the loop, which closes every connection and the listening socket, then
-     * closes the store. Waits for all that unless called from the loop itself. Idempotent.
+     * closes the store unless a cluster node owns it. Waits for all that unless called from the loop
+     * itself. Idempotent.
      */
     public void stop() {
         if (running.getAndSet(false)) {
@@ -185,12 +231,15 @@ public final class EventLoopServer implements AutoCloseable {
     private void run() {
         try {
             while (running.get()) {
-                if (runnable.isEmpty()) {
+                if (runnable.isEmpty() && tasks.isEmpty()) {
                     selector.select();
                 } else {
                     selector.selectNow();
                 }
                 handleReadyKeys();
+                for (Runnable task = tasks.poll(); task != null; task = tasks.poll()) {
+                    task.run();
+                }
                 runUnblockedConnections();
                 if (!commitRound()) {
                     break;
@@ -248,7 +297,8 @@ public final class EventLoopServer implements AutoCloseable {
                 ch.configureBlocking(false);
                 ch.setOption(StandardSocketOptions.TCP_NODELAY, true);
                 SelectionKey key = ch.register(selector, SelectionKey.OP_READ);
-                key.attach(new Connection(ch, key, new RespParser(maxBulkBytes), handler, config.outputSoftLimit()));
+                key.attach(new Connection(ch, key, new RespParser(maxBulkBytes), handler, config.outputSoftLimit(),
+                        cluster, this));
                 stats.connectionOpened();
             } catch (IOException e) {
                 LOG.log(System.Logger.Level.DEBUG, "Dropping a connection that failed to set up", e);
@@ -361,13 +411,15 @@ public final class EventLoopServer implements AutoCloseable {
         } catch (IOException e) {
             LOG.log(System.Logger.Level.WARNING, "Error closing the selector", e);
         }
-        try {
-            store.close();
-        } catch (IOException | RuntimeException e) {
-            if (failure == null) {
-                failure = e;
+        if (ownsStore) {
+            try {
+                store.close();
+            } catch (IOException | RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                }
+                LOG.log(System.Logger.Level.ERROR, "Error closing the store", e);
             }
-            LOG.log(System.Logger.Level.ERROR, "Error closing the store", e);
         }
         LOG.log(System.Logger.Level.INFO, "Server on port {0,number,#} stopped", port);
     }

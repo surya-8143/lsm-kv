@@ -5,6 +5,7 @@ import io.github.surya_8143.lsmkv.KvIterator;
 import io.github.surya_8143.lsmkv.KvStore;
 import io.github.surya_8143.lsmkv.LsmStore;
 import io.github.surya_8143.lsmkv.Stats;
+import io.github.surya_8143.lsmkv.util.Bytes;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -38,7 +39,7 @@ import java.util.Set;
  *       {@code +} an unbounded end; at most {@code n} pairs (1,000 by default, 100,000 at most), and
  *       fewer if the reply reaches the reply limit first (a client pages on from the last key)</td></tr>
  *   <tr><td>{@code INFO [section ...]}</td><td>{@code server}, {@code stats} and {@code storage}
- *       sections as a bulk string</td></tr>
+ *       sections (and {@code cluster} in cluster mode) as a bulk string</td></tr>
  *   <tr><td>{@code COMMAND ...}</td><td>an empty array, so {@code redis-cli} starts cleanly</td></tr>
  *   <tr><td>{@code CONFIG GET p ...}</td><td>{@code save ""} and {@code appendonly yes} for those
  *       names, which {@code redis-benchmark} asks for; nothing for others</td></tr>
@@ -57,6 +58,12 @@ import java.util.Set;
  * the memory one command can make the server allocate: without it, {@code RANGE - + LIMIT 100000}
  * over 1 MiB values would try to build a 100 GB reply.
  *
+ * <p><strong>In cluster mode</strong> ({@link Cluster}) the connection sends writes through the
+ * cluster's log ({@link #kind} tells it which commands are writes, and {@link #checkClusterWrite}
+ * checks them first) and runs reads here once the cluster confirms them. Keys starting with a zero
+ * byte are the node's own bookkeeping: reads refuse them, {@code RANGE} starts after them, and
+ * {@code INFO} adds a {@code cluster} section.
+ *
  * <p>Not thread-safe: the event loop calls it from its one thread, which also makes the
  * read-then-write commands ({@code SET NX/XX}, {@code DEL}) atomic with respect to other clients.
  */
@@ -72,6 +79,16 @@ public final class CommandHandler {
         CLOSE
     }
 
+    /** How a command runs in cluster mode. */
+    public enum Kind {
+        /** Runs here at once: {@code PING}, {@code INFO} and the like. */
+        LOCAL,
+        /** Runs here once the cluster confirms a linearizable read. */
+        READ,
+        /** Goes through the cluster's log. */
+        WRITE
+    }
+
     /** {@code RANGE}'s pair limit when none is given. */
     public static final int DEFAULT_RANGE_LIMIT = 1_000;
     /** The largest {@code LIMIT} {@code RANGE} accepts, bounding one reply's memory. */
@@ -79,6 +96,8 @@ public final class CommandHandler {
 
     private static final System.Logger LOG = System.getLogger(CommandHandler.class.getName());
     private static final int MAX_NAME_IN_ERROR = 128;
+    private static final String RESERVED = "ERR keys starting with a zero byte are reserved in cluster mode";
+    private static final byte[] FIRST_USER_KEY = {1};
     private static final String VERSION =
             Objects.requireNonNullElse(CommandHandler.class.getPackage().getImplementationVersion(), "dev");
 
@@ -87,6 +106,7 @@ public final class CommandHandler {
     private final ServerConfig.Fsync fsync;
     private final int port;
     private final long maxReplyBytes;
+    private final Cluster cluster;
 
     /**
      * Creates a handler over {@code store}.
@@ -98,6 +118,17 @@ public final class CommandHandler {
      */
     public CommandHandler(KvStore store, ServerStats serverStats, ServerConfig.Fsync fsync, int port,
                           long maxReplyBytes) {
+        this(store, serverStats, fsync, port, maxReplyBytes, null);
+    }
+
+    /**
+     * Creates a handler for a cluster node, or for a single node if {@code cluster} is null.
+     *
+     * @param store the node's replica, which only the cluster's log writes to
+     */
+    public CommandHandler(KvStore store, ServerStats serverStats, ServerConfig.Fsync fsync, int port,
+                          long maxReplyBytes, Cluster cluster) {
+        this.cluster = cluster;
         this.store = Objects.requireNonNull(store, "store");
         this.serverStats = Objects.requireNonNull(serverStats, "serverStats");
         this.fsync = Objects.requireNonNull(fsync, "fsync");
@@ -117,6 +148,26 @@ public final class CommandHandler {
         }
     }
 
+    /** Which way a command runs in cluster mode. */
+    public Kind kind(byte[][] args) {
+        return switch (commandName(args[0])) {
+            case "SET", "DEL", "MSET" -> Kind.WRITE;
+            case "GET", "MGET", "EXISTS", "RANGE" -> Kind.READ;
+            default -> Kind.LOCAL;
+        };
+    }
+
+    /**
+     * Counts a write command in cluster mode and checks it before it goes to the cluster.
+     *
+     * @return null if it can be replicated, else the error reply
+     */
+    public byte[] checkClusterWrite(byte[][] args) {
+        serverStats.commandProcessed();
+        String error = WriteCommands.check(args, true);
+        return error == null ? null : WriteCommands.error(error);
+    }
+
     /**
      * Executes one command and appends its reply to {@code out}.
      *
@@ -128,7 +179,12 @@ public final class CommandHandler {
         try {
             return switch (name) {
                 case "GET" -> get(args, out);
-                case "SET", "DEL", "MSET" -> write(args, out);
+                case "SET", "DEL", "MSET" -> {
+                    if (cluster != null) {
+                        throw new IllegalStateException("a write must go through the cluster's log");
+                    }
+                    yield write(args, out);
+                }
                 case "EXISTS" -> exists(args, out);
                 case "MGET" -> mget(args, out);
                 case "RANGE" -> range(args, out);
@@ -164,6 +220,7 @@ public final class CommandHandler {
 
     private Outcome get(byte[][] args, RespWriter out) throws IOException, CommandError {
         arity(args, 2, 2);
+        checkKey(args[1]);
         byte[] value = store.get(args[1]);
         if (value == null) {
             out.nullBulk();
@@ -191,6 +248,7 @@ public final class CommandHandler {
 
     private Outcome exists(byte[][] args, RespWriter out) throws IOException, CommandError {
         arity(args, 2, Integer.MAX_VALUE);
+        checkKeys(args);
         int count = 0;
         for (int i = 1; i < args.length; i++) {
             if (store.get(args[i]) != null) {
@@ -203,6 +261,7 @@ public final class CommandHandler {
 
     private Outcome mget(byte[][] args, RespWriter out) throws IOException, CommandError {
         arity(args, 2, Integer.MAX_VALUE);
+        checkKeys(args);
         byte[][] values = new byte[args.length - 1][];
         long bytes = 0;
         for (int i = 1; i < args.length; i++) {
@@ -240,9 +299,12 @@ public final class CommandHandler {
         }
         byte[] start = isSingle(args[1], '-') ? null : args[1];
         byte[] end = isSingle(args[2], '+') ? null : args[2];
+        if (cluster != null && (start == null || start.length == 0 || start[0] == 0)) {
+            start = FIRST_USER_KEY; // past the reserved keys
+        }
         List<KvEntry> entries = new ArrayList<>(Math.min(limit, 64));
         long bytes = 0;
-        if (limit > 0) {
+        if (limit > 0 && (start == null || end == null || Bytes.compare(start, end) < 0)) {
             try (KvIterator it = store.scan(start, end)) {
                 // Always at least one pair, so a client paging on from the last key makes progress.
                 while (entries.size() < limit && (entries.isEmpty() || bytes < maxReplyBytes) && it.hasNext()) {
@@ -327,6 +389,10 @@ public final class CommandHandler {
         if (all || sections.contains("storage")) {
             storageSection(sb);
         }
+        if (cluster != null && (all || sections.contains("cluster"))) {
+            section(sb, "Cluster");
+            cluster.info((name, value) -> field(sb, name, value));
+        }
         out.bulk(sb.toString().getBytes(StandardCharsets.UTF_8));
         return Outcome.READ;
     }
@@ -334,7 +400,7 @@ public final class CommandHandler {
     private void serverSection(StringBuilder sb) {
         section(sb, "Server");
         field(sb, "lsmkv_version", VERSION);
-        field(sb, "role", "master");
+        field(sb, "role", cluster == null ? "master" : cluster.role());
         field(sb, "process_id", ProcessHandle.current().pid());
         field(sb, "tcp_port", port);
         field(sb, "fsync", fsync);
@@ -407,6 +473,18 @@ public final class CommandHandler {
 
     private static String ratio(long part, long whole) {
         return whole <= 0 ? "0.0000" : String.format(Locale.ROOT, "%.4f", (double) part / whole);
+    }
+
+    private void checkKey(byte[] key) throws CommandError {
+        if (cluster != null && key.length > 0 && key[0] == 0) {
+            throw new CommandError(RESERVED);
+        }
+    }
+
+    private void checkKeys(byte[][] args) throws CommandError {
+        for (int i = 1; i < args.length; i++) {
+            checkKey(args[i]);
+        }
     }
 
     private static void arity(byte[][] args, int min, int max) throws CommandError {
