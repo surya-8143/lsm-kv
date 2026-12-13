@@ -171,7 +171,7 @@ Redis keeps everything in memory. LSM-KV keeps its data on disk behind a 64 MiB 
 
 ## Correctness and testing
 
-453 unit and 28 integration tests run on every build on Linux and Windows, with a JaCoCo gate (line coverage 92%). A nightly job runs the larger sizes. Details: [docs/TESTING.md](docs/TESTING.md).
+453 unit and 29 integration tests run on every build on Linux and Windows, with a JaCoCo gate (line coverage 92%). A nightly job runs the larger sizes. Details: [docs/TESTING.md](docs/TESTING.md).
 
 - **Model-based:** random sequences of puts, deletes, batches, scans, flushes, compactions and reopens must behave exactly like a `TreeMap`, under 24 configurations (jqwik, with shrinking).
 - **Process crashes:** a child JVM writes and acknowledges; the test kills it (`SIGKILL` / `TerminateProcess`) or halts it at an injected crash point, reopens the store, and checks that every acknowledged write survived and nothing else appeared.

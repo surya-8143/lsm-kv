@@ -52,8 +52,21 @@
           <archive>
             <manifest>
               <mainClass>io.github.surya_8143.lsmkv.cli.Main</mainClass>
+              <!-- Implementation-Version: the server's INFO reports it as lsmkv_version. -->
+              <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
             </manifest>
           </archive>
+        </configuration>
+      </plugin>
+      <plugin>
+        <!-- PackagedJarIT runs the packaged jar with java -jar. -->
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <configuration>
+          <systemPropertyVariables>
+            <lsmkv.jar>${project.build.directory}/${project.build.finalName}.jar</lsmkv.jar>
+            <lsmkv.version>${project.version}</lsmkv.version>
+          </systemPropertyVariables>
         </configuration>
       </plugin>
       <plugin>
