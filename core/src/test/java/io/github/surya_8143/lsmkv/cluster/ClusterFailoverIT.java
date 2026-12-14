@@ -29,7 +29,7 @@ import redis.clients.jedis.exceptions.JedisDataException;
 class ClusterFailoverIT {
 
     private static final int KEYS = 10_000;
-    private static final int CLIENTS = 8;
+    private static final int CLIENTS = 32;
 
     @TempDir
     Path dir;
