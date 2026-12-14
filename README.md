@@ -68,6 +68,8 @@ redis-cli -p 6380 set hello world
 redis-cli -p 6380 get hello
 ```
 
+![The stock redis-cli sets, reads, deletes and range-scans keys; the server is killed with kill -9 and restarted, and every acknowledged write is still there](docs/img/demo-server.gif)
+
 No local `redis-cli`? Start the server with `--bind 0.0.0.0` and use Docker's:
 
 ```
@@ -147,7 +149,7 @@ sequenceDiagram
 
 [DESIGN.md, chapter 9](docs/DESIGN.md#9-replication-the-raft-runtime-and-cluster-mode) explains the runtime; chapter 8 covers the Raft core.
 
-<!-- Failover demo GIF goes here: docs/img/failover.gif -->
+![Three nodes start; a write goes through the leader and a follower redirects; the leader is killed with SIGKILL; another node takes over in a higher term with the data intact; the old leader rejoins as a follower and catches up](docs/img/demo-failover.gif)
 
 ### Try failover
 
