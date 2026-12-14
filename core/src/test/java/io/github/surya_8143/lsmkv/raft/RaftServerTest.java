@@ -14,6 +14,7 @@ import io.github.surya_8143.lsmkv.wal.SyncPolicy;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -30,6 +31,13 @@ import org.junit.jupiter.api.io.TempDir;
 class RaftServerTest {
 
     private static final Options KV_OPTIONS = Options.forTesting().toBuilder().syncPolicy(SyncPolicy.NONE).build();
+
+    /**
+     * The nodes' tick: elections after 0.4-0.8 s. Each node fsyncs a real Raft log, and on a slow disk
+     * (GitHub's Windows runners) one fsync can stall a node past the default 100-200 ms, which starts
+     * an election the test didn't ask for.
+     */
+    private static final Duration TICK = Duration.ofMillis(40);
 
     @TempDir
     Path dir;
@@ -201,16 +209,40 @@ class RaftServerTest {
         }
     }
 
+    /**
+     * Leadership may move during the test (Raft doesn't promise it won't), so each request goes to
+     * whichever node leads at the time, and a write acknowledged by one leader must be seen by a read
+     * on the next.
+     */
     @Test
     void aReadOnTheLeaderSeesEveryAcknowledgedWrite() throws Exception {
         List<Node> cluster = startCluster(3);
-        Node leader = awaitLeader(cluster);
         for (int i = 0; i < 100; i++) {
-            leader.server.propose(command("SET", "counter", Integer.toString(i))).get(10, SECONDS);
-            CompletableFuture<Void> read = leader.server.readIndex();
-            read.get(10, SECONDS);
-            assertThat(new String(leader.store.get("counter".getBytes(ISO_8859_1)), ISO_8859_1))
-                    .isEqualTo(Integer.toString(i));
+            byte[] write = command("SET", "counter", Integer.toString(i));
+            onTheLeader(cluster, leader -> leader.server.propose(write).get(10, SECONDS));
+            Node served = onTheLeader(cluster, leader -> {
+                leader.server.readIndex().get(10, SECONDS);
+                return leader;
+            });
+            assertThat(new String(served.store.get("counter".getBytes(ISO_8859_1)), ISO_8859_1))
+                    .as("read %d on node %d", i, served.id).isEqualTo(Integer.toString(i));
+        }
+    }
+
+    private interface LeaderCall<T> {
+        T call(Node leader) throws Exception;
+    }
+
+    /** Runs {@code call} on the current leader, again on the next one if leadership moved meanwhile. */
+    private static <T> T onTheLeader(List<Node> cluster, LeaderCall<T> call) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return call.call(awaitLeader(cluster));
+            } catch (ExecutionException e) {
+                if (!(e.getCause() instanceof NotLeaderException) || attempt == 10) {
+                    throw e;
+                }
+            }
         }
     }
 
@@ -329,7 +361,7 @@ class RaftServerTest {
                 }
             };
             transport = network.transport(id);
-            server = new RaftServer(RaftCore.Config.of(id, voters), wrapped, counted, transport, RaftServer.DEFAULT_TICK);
+            server = new RaftServer(RaftCore.Config.of(id, voters), wrapped, counted, transport, TICK);
         }
 
         void stop() throws IOException {

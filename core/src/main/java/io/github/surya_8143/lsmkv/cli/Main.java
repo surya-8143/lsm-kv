@@ -7,6 +7,7 @@ import io.github.surya_8143.lsmkv.cluster.ClusterNode;
 import io.github.surya_8143.lsmkv.env.FileNames;
 import io.github.surya_8143.lsmkv.env.NioEnv;
 import io.github.surya_8143.lsmkv.memtable.Value;
+import io.github.surya_8143.lsmkv.raft.RaftServer;
 import io.github.surya_8143.lsmkv.server.EventLoopServer;
 import io.github.surya_8143.lsmkv.server.ServerConfig;
 import io.github.surya_8143.lsmkv.sstable.Footer;
@@ -24,6 +25,7 @@ import io.github.surya_8143.lsmkv.version.VersionEdit.LeveledFile;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -40,7 +42,7 @@ import java.util.Locale;
  *                          --dir data --port 6380 --bind 127.0.0.1 --fsync always|everysec|no --cache-mb 64
  *   node --id N --peers L  run node N of a replicated cluster until Ctrl+C; L lists every node as
  *                          id=host:raftPort/clientPort, comma-separated; also --dir (data/nN),
- *                          --bind (the node's host from L) and --cache-mb
+ *                          --bind (the node's host from L), --cache-mb and --tick-ms (10)
  * </pre>
  *
  * Every command but {@code server} and {@code node} only reads: {@code stats} opens the tables the MANIFEST lists
@@ -96,7 +98,7 @@ public final class Main {
         err.println("       lsm-kv server [--dir data] [--port 6380] [--bind 127.0.0.1] "
                 + "[--fsync always|everysec|no] [--cache-mb 64]");
         err.println("       lsm-kv node --id 1 --peers 1=127.0.0.1:7001/6381,2=127.0.0.1:7002/6382,3=127.0.0.1:7003/6383 "
-                + "[--dir data/n1] [--bind host] [--cache-mb 64]");
+                + "[--dir data/n1] [--bind host] [--cache-mb 64] [--tick-ms 10]");
         return 2;
     }
 
@@ -108,9 +110,11 @@ public final class Main {
     private static int node(String[] flags, PrintStream out, PrintStream err) {
         ClusterConfig cluster;
         ServerConfig config;
+        Duration tick;
         try {
             Integer id = null;
             String peers = null;
+            int tickMillis = (int) RaftServer.DEFAULT_TICK.toMillis();
             boolean dirGiven = false;
             boolean bindGiven = false;
             List<String> serverFlags = new ArrayList<>();
@@ -120,6 +124,7 @@ public final class Main {
                 }
                 switch (flags[i]) {
                     case "--id" -> id = parseId(flags[i + 1]);
+                    case "--tick-ms" -> tickMillis = parseTick(flags[i + 1]);
                     case "--peers" -> peers = flags[i + 1];
                     case "--port", "--fsync" -> throw new IllegalArgumentException(flags[i]
                             + " doesn't apply to a cluster node: its ports come from --peers, its durability from the Raft log");
@@ -142,13 +147,14 @@ public final class Main {
             if (!bindGiven) {
                 config = config.withBind(cluster.self().host());
             }
+            tick = Duration.ofMillis(tickMillis);
         } catch (IllegalArgumentException e) {
             err.println("error: " + e.getMessage());
             return usage(err);
         }
         ClusterNode node;
         try {
-            node = ClusterNode.start(cluster, config);
+            node = ClusterNode.start(cluster, config, tick);
         } catch (IOException | RuntimeException e) {
             err.println("error: " + e);
             return 1;
@@ -176,6 +182,18 @@ public final class Main {
             return 1;
         }
         return 0;
+    }
+
+    private static int parseTick(String text) {
+        try {
+            int millis = Integer.parseInt(text);
+            if (millis >= 1 && millis <= 10_000) {
+                return millis;
+            }
+        } catch (NumberFormatException e) {
+            // Reported below.
+        }
+        throw new IllegalArgumentException("--tick-ms needs a number of milliseconds from 1 to 10000, not " + text);
     }
 
     private static int parseId(String text) {

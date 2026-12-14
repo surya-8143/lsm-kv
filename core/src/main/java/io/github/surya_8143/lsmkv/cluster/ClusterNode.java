@@ -57,14 +57,16 @@ public final class ClusterNode implements Closeable {
     private final TcpTransport transport;
     private final long timeoutMillis;
     private final EventLoopServer server;
+    private final Duration tick;
     private volatile RaftServer raft;
     private volatile Map<Integer, String> clientAddresses = Map.of();
     private boolean started;
     private boolean closed;
 
     private ClusterNode(int id, LsmStore store, FileRaftStorage storage, TcpTransport transport,
-            ServerConfig serverConfig, Duration requestTimeout) throws IOException {
+            ServerConfig serverConfig, Duration requestTimeout, Duration tick) throws IOException {
         this.id = id;
+        this.tick = tick;
         this.store = store;
         this.storage = storage;
         this.transport = transport;
@@ -79,8 +81,22 @@ public final class ClusterNode implements Closeable {
      */
     public static ClusterNode open(int id, ServerConfig serverConfig, InetSocketAddress raftAddress,
             Duration requestTimeout) throws IOException {
+        return open(id, serverConfig, raftAddress, requestTimeout, RaftServer.DEFAULT_TICK);
+    }
+
+    /**
+     * As {@link #open(int, ServerConfig, InetSocketAddress, Duration)}, with Raft ticking every
+     * {@code tick}: elections time out after 10-20 ticks and the leader sends heartbeats every 2. The
+     * default, 10 ms, fails over fast on a local SSD; a disk whose fsync can stall for longer than the
+     * election timeout needs a longer tick, or a stalled node will cause needless elections.
+     */
+    public static ClusterNode open(int id, ServerConfig serverConfig, InetSocketAddress raftAddress,
+            Duration requestTimeout, Duration tick) throws IOException {
         if (requestTimeout.isNegative() || requestTimeout.isZero()) {
             throw new IllegalArgumentException("requestTimeout must be positive");
+        }
+        if (tick.isNegative() || tick.isZero()) {
+            throw new IllegalArgumentException("tick must be positive");
         }
         Options options = serverConfig.storeOptions().toBuilder().syncPolicy(SyncPolicy.NONE).build();
         LsmStore store = LsmStore.open(serverConfig.dir(), options);
@@ -89,7 +105,7 @@ public final class ClusterNode implements Closeable {
         try {
             storage = FileRaftStorage.open(options.env(), serverConfig.dir().resolve("raft"));
             transport = TcpTransport.bind(id, raftAddress);
-            return new ClusterNode(id, store, storage, transport, serverConfig, requestTimeout);
+            return new ClusterNode(id, store, storage, transport, serverConfig, requestTimeout, tick);
         } catch (IOException | RuntimeException e) {
             TcpTransport t = transport;
             FileRaftStorage st = storage;
@@ -100,10 +116,16 @@ public final class ClusterNode implements Closeable {
 
     /** Opens node {@code cluster.id()} where {@code cluster} says, and starts it. */
     public static ClusterNode start(ClusterConfig cluster, ServerConfig serverConfig) throws IOException {
+        return start(cluster, serverConfig, RaftServer.DEFAULT_TICK);
+    }
+
+    /** As {@link #start(ClusterConfig, ServerConfig)}, with Raft ticking every {@code tick}. */
+    public static ClusterNode start(ClusterConfig cluster, ServerConfig serverConfig, Duration tick)
+            throws IOException {
         ClusterConfig.Member self = cluster.self();
         ServerConfig own = serverConfig.withPort(self.clientPort());
         ClusterNode node = open(cluster.id(), own, new InetSocketAddress(own.bind(), self.raftPort()),
-                DEFAULT_REQUEST_TIMEOUT);
+                DEFAULT_REQUEST_TIMEOUT, tick);
         try {
             node.start(cluster.members());
         } catch (IOException | RuntimeException e) {
@@ -130,7 +152,7 @@ public final class ClusterNode implements Closeable {
         }
         clientAddresses = Map.copyOf(addresses);
         RaftServer r = new RaftServer(RaftCore.Config.of(id, List.copyOf(addresses.keySet())), storage, stateMachine,
-                transport, RaftServer.DEFAULT_TICK);
+                transport, tick);
         r.start();
         raft = r;
         started = true;

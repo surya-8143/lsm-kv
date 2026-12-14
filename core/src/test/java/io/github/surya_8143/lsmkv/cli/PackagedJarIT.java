@@ -211,7 +211,7 @@ class PackagedJarIT {
             process = new ProcessBuilder(
                             Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-Xmx256m", "-jar",
                             System.getProperty("lsmkv.jar"), "node", "--id", String.valueOf(id), "--peers", peers,
-                            "--dir", dir.toString())
+                            "--dir", dir.toString(), "--tick-ms", "40")
                     .redirectErrorStream(true)
                     .start();
             BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));

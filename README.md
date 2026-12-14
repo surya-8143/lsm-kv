@@ -194,6 +194,7 @@ java -jar core/target/lsm-kv-core-1.1.0.jar node --id 1 --peers 1=127.0.0.1:7001
 | `--dir` | `data/n<id>` | the node's store and Raft log |
 | `--bind` | the node's host in `--peers` | address to listen on, for clients and Raft |
 | `--cache-mb` | `64` | block cache size |
+| `--tick-ms` | `10` | Raft's tick: elections time out after 10–20 ticks, heartbeats go out every 2. Raise it on a disk whose fsync can stall for longer than the election timeout |
 
 `--port` and `--fsync` don't apply: the ports come from `--peers`, and durability from the Raft log. `INFO cluster` shows the node's role, term, leader, and commit and applied indexes.
 

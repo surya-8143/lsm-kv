@@ -28,6 +28,13 @@ final class TestCluster implements AutoCloseable {
 
     static final String HOST = "127.0.0.1";
 
+    /**
+     * The nodes' Raft tick: elections after 0.4-0.8 s instead of the default 0.1-0.2 s. Each node
+     * fsyncs a real Raft log, and on a slow disk (GitHub's Windows runners) one fsync can stall a node
+     * long enough to start an election a test didn't ask for.
+     */
+    static final Duration TICK = Duration.ofMillis(40);
+
     private final Path dir;
     private final Duration requestTimeout;
     private final List<ClusterNode> nodes = new ArrayList<>();
@@ -43,7 +50,7 @@ final class TestCluster implements AutoCloseable {
         try {
             for (int id = 1; id <= size; id++) {
                 ClusterNode node = ClusterNode.open(id, config(dir, id, 0),
-                        new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), requestTimeout);
+                        new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), requestTimeout, TICK);
                 c.nodes.add(node);
                 c.members.add(new ClusterConfig.Member(id, HOST, node.raftAddress().getPort(), node.clientPort()));
             }
@@ -105,7 +112,7 @@ final class TestCluster implements AutoCloseable {
         }
         ClusterConfig.Member m = members.get(id - 1);
         ClusterNode n = ClusterNode.open(id, config(dir, id, m.clientPort()),
-                new InetSocketAddress(InetAddress.getLoopbackAddress(), m.raftPort()), requestTimeout);
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), m.raftPort()), requestTimeout, TICK);
         try {
             n.start(members);
         } catch (IOException | RuntimeException e) {

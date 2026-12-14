@@ -459,7 +459,7 @@ flowchart LR
 - `cluster` ([`ClusterNode`](../core/src/main/java/io/github/surya_8143/lsmkv/cluster/ClusterNode.java)) opens the store, the Raft log and the transport, and maps Raft's failures to replies.
 
 **The Raft thread** ([RaftServer.java:228](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftServer.java#L228)):
-- **One thread owns the core.** Everything reaches it through one bounded queue: messages from the transport, proposals, reads and a stop request. Ticks come from the queue's poll deadline, every 10 ms, so elections time out after 100–200 ms. Time lost to a stall, such as a GC pause, is dropped rather than replayed as a burst of ticks that could start an election the moment the thread resumes.
+- **One thread owns the core.** Everything reaches it through one bounded queue: messages from the transport, proposals, reads and a stop request. Ticks come from the queue's poll deadline, every 10 ms by default (`--tick-ms`), so elections time out after 100–200 ms. Time lost to a stall, such as a GC pause, is dropped rather than replayed as a burst of ticks that could start an election the moment the thread resumes.
 - **Each round** takes up to 1,024 waiting events, ticks if due, then handles every Ready in the order the core requires ([RaftServer.java:300](../core/src/main/java/io/github/surya_8143/lsmkv/raft/RaftServer.java#L300)): persist, send, apply, answer reads, advance. Proposals that arrive together are persisted with one log sync and travel in shared messages. This is group commit, as in chapters 2 and 7.
 - **A write is answered when its entry applies.** Its future is filed under the index and term the proposal got. When an entry applies at that index with the same term, the future gets the state machine's reply. If the term differs, a new leader overwrote the entry, and the future fails with NOTLEADER. So a reply means the write is committed and in the local store.
 - **A read** gets a read index from the core (chapter 8's ReadIndex). Once a majority confirms it, the read waits in a priority queue until the node has applied that far. The core drops pending reads silently when it loses leadership, so after each round the thread fails them itself if the role or term changed.
@@ -487,13 +487,12 @@ flowchart LR
 - **Every request has a 5 s deadline.** A node cut off from the majority can't answer at all. A write that times out gets `-TIMEOUT ...; the write may still take effect`, because its entry may still commit.
 - **Keys starting with a zero byte are refused,** since `\0raft/applied` lives in the same keyspace. `INFO` reports the node's `role`, and its `cluster` section the term, leader, commit and applied indexes, log syncs and dropped messages.
 
-**Measured.** In `ClusterFailoverIT`, 32 clients wrote 10,000 keys while the leader was stopped a third of the way through:
-- a new leader was elected 104–483 ms after the stop, over eleven runs on this laptop and on GitHub's Linux and Windows runners;
-- the clients followed redirects and retried their in-flight writes;
+**Measured.** In `ClusterFailoverIT`, clients wrote 10,000 keys while the leader was stopped a third of the way through:
+- with the default 10 ms tick, a new leader was elected 104–483 ms after the stop, over eleven runs on this laptop and on GitHub's Linux and Windows runners;
 - every acknowledged write was readable afterwards;
 - the old leader, restarted, caught up to identical contents.
 
-With the demo scripts, killing the leader process gave a new leader within a second as well.
+With the demo scripts, killing the leader process gave a new leader within a second as well. The tests now run their nodes with a 40 ms tick; the last limit below explains why.
 
 **Alternatives.**
 - **Followers proxy to the leader.** Clients would need no redirect logic, but every follower request would take an extra hop, and the follower would hold requests on the leader's behalf. Redirecting is simpler and is what Redis Cluster does.
@@ -508,3 +507,4 @@ With the demo scripts, killing the leader process gave a new leader within a sec
 - **No client de-duplication.** A write retried after a timeout can apply twice. `SET`, `DEL` and `MSET` reach the same final state either way, but a retried `SET NX` may answer nil for a write that took effect.
 - **All reads and writes go through the leader;** followers only redirect.
 - **No authentication or TLS,** on the client port or the Raft port.
+- **Fast elections assume a fast disk.** The Raft thread can't send heartbeats or answer them while it waits for an fsync. If one fsync takes longer than the 100–200 ms election timeout, the other nodes elect a new leader, or a leader that hears from no majority in time steps down. Nothing is lost, but clients see a needless failover. GitHub's Windows runners caused exactly this in a test, so the tests use a 40 ms tick (0.4–0.8 s), and `--tick-ms` raises it for slow disks. etcd defaults to a 1 s election timeout for the same reason. A leader could also write its log while replicating, as the Raft thesis allows (§10.2.1), to keep its own fsync off the critical path.

@@ -129,6 +129,8 @@ class MainTest {
         assertNodeUsage("look like", "node", "--id", "1", "--peers", "1=127.0.0.1:7001");
         assertNodeUsage("--port doesn't apply", "node", "--id", "1", "--peers", peers, "--port", "6380");
         assertNodeUsage("--fsync doesn't apply", "node", "--id", "1", "--peers", peers, "--fsync", "always");
+        assertNodeUsage("--tick-ms needs", "node", "--id", "1", "--peers", peers, "--tick-ms", "0");
+        assertNodeUsage("--tick-ms needs", "node", "--id", "1", "--peers", peers, "--tick-ms", "fast");
         assertNodeUsage("--bogus", "node", "--id", "1", "--peers", peers, "--dir", nodeDir, "--bogus", "x");
         assertThat(dir.resolve("n1")).doesNotExist();
     }
